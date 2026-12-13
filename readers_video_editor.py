@@ -35,7 +35,7 @@ from PyQt5.QtMultimediaWidgets import QVideoWidget
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 APP = "readers-video-editor"
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 
 def _app_dirs():
@@ -70,9 +70,9 @@ ANTI_CLICK = 0.01           # the shortest fade, even with "fade = 0"
 ESTIMATED_PLAY = 0.25       # words placed from subtitles: the quiet point is looked for on both sides
 PAUSE_SPEECH = 0.15         # below, a dip is part of the speech
 PAUSE_MARK = 0.25           # a pause of the voice serves as a landmark for the ends of sentences from here
-SENTENCE_END = ".!?…"
-PUNCTUATION = SENTENCE_END + ",;:—–"
-CLOSERS = "»\"”’')]   "
+SENTENCE_END = ".!?…。！？"
+PUNCTUATION = SENTENCE_END + ",;:—–，、；："
+CLOSERS = "»\"”’')]   」』）】"
 
 EXT_VIDEO = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".ts", ".mts", ".3gp", ".ogv"}
 EXT_AUDIO = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".oga", ".opus", ".aac", ".wma", ".aiff", ".aif", ".amr", ".mka"}
@@ -2533,14 +2533,41 @@ def _fetch_mac_tool(name, target, page, progress, task):
 
 
 def ensure_ffmpeg_tools(progress, task):
-    """ffmpeg and ffprobe reachable by name for the toolkit: the system's (Linux, Windows), or on
-    a Mac static builds fetched into the app's bin folder, ffmpeg behind FFMPEG_WRAPPER. Returns
-    the folder to put first on the PATH, or None."""
+    """ffmpeg and ffprobe reachable by name for the toolkit: the system's (Linux, Windows), or
+    static builds fetched into the app's bin folder (macOS behind FFMPEG_WRAPPER, Windows from
+    BtbN's GPL zip when missing). Returns the folder to put first on the PATH, or None."""
     if sys.platform != "darwin":
         if shutil.which("ffmpeg") and shutil.which("ffprobe"):
             return None
         own = os.path.join(DATA_DIR, "bin")
         if _own_tool("ffmpeg") and _own_tool("ffprobe"):
+            return own
+        if sys.platform == "win32":
+            import urllib.request
+            import zipfile
+            os.makedirs(own, exist_ok=True)
+            progress(_("Fetching %1 (once)…", "ffmpeg"))
+            zpath = os.path.join(own, "ffmpeg-win64.zip")
+            url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+            req = urllib.request.Request(url, headers={"User-Agent": APP + "/" + VERSION})
+            with https_open(req, timeout=300) as r, open(zpath, "wb") as f:
+                while True:
+                    if task.get("cancelled"):
+                        raise Cancelled()
+                    chunk = r.read(1 << 18)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            with zipfile.ZipFile(zpath) as z:
+                for name in ("ffmpeg.exe", "ffprobe.exe"):
+                    member = next((m for m in z.namelist() if m.endswith("/bin/" + name)), None)
+                    if not member:
+                        raise RuntimeError(_("%1 could not be fetched.", name))
+                    target = os.path.join(own, name)
+                    with z.open(member) as src, open(target + ".part", "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.replace(target + ".part", target)
+            os.unlink(zpath)
             return own
         raise RuntimeError(_("ffmpeg and ffprobe were not found on this computer: install ffmpeg."))
     own = os.path.join(DATA_DIR, "bin")
@@ -2570,6 +2597,36 @@ def ensure_ffmpeg_tools(progress, task):
 _RUN_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # no console window on Windows
 
 
+def _popen_group_flags():
+    """Spawn background tools in their own process group so Stop / closeEvent kills their whole tree."""
+    if sys.platform == "win32":
+        return {"creationflags": 0x08000000 | 0x00000200}
+    return {"start_new_session": True}
+
+
+def _kill_proc(proc):
+    if not proc:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, **_RUN_FLAGS)
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), 9)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
 # ------------------------------------------------------------------------------------------
 # A video from an address: YouTube, X (Twitter) and the other sites yt-dlp knows. The app keeps
 # its own copy of the standalone yt-dlp in the data folder (fetched once, 40 MB) and lets it
@@ -2580,7 +2637,11 @@ _RUN_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   
 BIN_DIR = os.path.join(DATA_DIR, "bin")
 YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 YTDLP_CHECK_EVERY = 24 * 3600
-YTDLP_FORMAT = "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+YTDLP_FORMAT = ("bv*[width<=1920][height<=1080][ext=mp4]+ba[ext=m4a]/"
+                "bv*[width<=1080][height<=1920][ext=mp4]+ba[ext=m4a]/"
+                "bv*[width<=1920][height<=1080]+ba/"
+                "bv*[width<=1080][height<=1920]+ba/"
+                "b[width<=1920][height<=1080]/b[width<=1080][height<=1920]/b")
 
 
 def _ytdlp_asset():
@@ -2680,25 +2741,26 @@ def _sub_lang(path, stem):
 
 
 def download_media(task, exe, url, folder, language, progress):
-    """Fetches the video (MP4, 1080p at most) and its subtitles in the wanted language, if the site
-    has them; returns (media path, srt path or None). The files land in `folder` under the video's
-    title; what the site added for other languages is dropped."""
+    """Fetches the video (MP4, 1080p on the shorter side at most) and its subtitles in the wanted
+    language, if the site has them; returns (media path, srt path or None). The files land in
+    `folder` under the video's title; what the site added for other languages is dropped."""
     work = Path(folder) / (".part-" + format(int(time.time() * 1000), "x"))
     work.mkdir(parents=True, exist_ok=True)
+    sub_langs = f"{language},{language}-*" if language else "all,-live_chat"
     cmd = [exe, "--no-playlist", "--newline", "--no-colors", "-f", YTDLP_FORMAT, "--merge-output-format", "mp4",
-           "--write-subs", "--sub-langs", "all", "--sub-format", "srt/best", "--convert-subs", "srt",
+           "--write-subs", "--sub-langs", sub_langs, "--sub-format", "srt/best", "--convert-subs", "srt",
            "--write-info-json", "--windows-filenames", "-o", str(work / "%(title).120B [%(id)s].%(ext)s")]
     ff = ffmpeg_exe()
     if ff:
         cmd += ["--ffmpeg-location", ff]
     cmd.append(url)
     tail = []
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_RUN_FLAGS)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_popen_group_flags())
     task["proc"] = proc
     try:
         for line in proc.stdout:
             if task.get("cancelled"):
-                proc.kill()
+                _kill_proc(proc)
                 break
             line = line.rstrip()
             tail = (tail + [line])[-12:]
@@ -2711,16 +2773,20 @@ def download_media(task, exe, url, folder, language, progress):
                 progress(0.0, _("Downloading…"))
         proc.wait()
     finally:
+        if proc.stdout:
+            proc.stdout.close()
         task["proc"] = None
     if task.get("cancelled"):
         shutil.rmtree(work, ignore_errors=True)
         raise Cancelled()
-    if proc.returncode != 0:
+    files = list(work.iterdir())
+    has_part = any(f.name.endswith(".part") or f.name.endswith(".ytdl") for f in files)
+    media = max((f for f in files if f.suffix.lower() in EXT_VIDEO | EXT_AUDIO), key=lambda f: f.stat().st_size, default=None)
+    # Keep an already-merged MP4 if yt-dlp only exited non-zero because a subtitle track hit HTTP 429
+    if proc.returncode != 0 and (media is None or has_part or media.stat().st_size == 0):
         shutil.rmtree(work, ignore_errors=True)
         errors = [l for l in tail if l.startswith("ERROR:")]
         raise RuntimeError(_("The download failed: %1", (errors[-1] if errors else " ".join(tail))[:400]))
-    files = list(work.iterdir())
-    media = max((f for f in files if f.suffix.lower() in EXT_VIDEO | EXT_AUDIO), key=lambda f: f.stat().st_size, default=None)
     if media is None:
         shutil.rmtree(work, ignore_errors=True)
         raise RuntimeError(_("The download failed: %1", _("no video in the answer")))
@@ -2734,20 +2800,63 @@ def download_media(task, exe, url, folder, language, progress):
               next((f for f in subs if _sub_lang(f, stem).lower().startswith(wanted + "-")), None)
     final = Path(folder) / media.name
     os.replace(media, final)
+    stale_srt = final.with_suffix(".srt")
     final_srt = None
     if srt is not None:
-        final_srt = final.with_suffix(".srt")
+        final_srt = stale_srt
         os.replace(srt, final_srt)
+    elif stale_srt.exists():
+        try:
+            stale_srt.unlink()
+        except OSError:
+            pass
     shutil.rmtree(work, ignore_errors=True)
     return str(final), (str(final_srt) if final_srt else None)
+
+
+def _parse_rate(raw):
+    try:
+        num, den = (raw or "0/1").split("/")
+        return float(num) / float(den) if float(den) else 0.0
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _pick_fps(r_fps, avg_fps=0.0):
+    if 1.0 <= avg_fps <= 120.0:
+        if not (1.0 <= r_fps <= 120.0) or abs(r_fps - avg_fps) > 1.0:
+            return round(avg_fps, 3)
+        return round(r_fps, 3)
+    if 1.0 <= r_fps <= 120.0:
+        return round(r_fps, 3)
+    cand = avg_fps if avg_fps > 0 else r_fps
+    return round(min(120.0, max(1.0, cand)), 3) if cand > 0 else 30.0
+
+
+def _stream_rotation(s):
+    rot = 0.0
+    try:
+        if (s.get("tags") or {}).get("rotate") is not None:
+            rot = float(s["tags"]["rotate"])
+    except (TypeError, ValueError):
+        pass
+    for sd in s.get("side_data_list") or []:
+        if isinstance(sd, dict) and sd.get("rotation") is not None:
+            try:
+                rot = float(sd["rotation"])
+            except (TypeError, ValueError):
+                pass
+    return rot
 
 
 def probe(path):
     """{type, duration, video:{codec, width, height, fps}, audio:{codec, rate, channels}} or {}."""
     fp = ffprobe_exe()
     if fp:
-        cmd = [fp, "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,"
-               "r_frame_rate,sample_rate,channels:stream_disposition=attached_pic", "-of", "json", path]
+        cmd = [fp, "-v", "error", "-show_entries",
+               "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_rate,channels:"
+               "stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation",
+               "-of", "json", path]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
             raw = json.loads(r.stdout or "{}")
@@ -2759,13 +2868,11 @@ def probe(path):
             if kind == "video" and video is None:
                 if (s.get("disposition") or {}).get("attached_pic"):
                     continue
-                fps = 0.0
-                try:
-                    num, den = (s.get("r_frame_rate") or "0/1").split("/")
-                    fps = float(num) / float(den) if float(den) else 0.0
-                except ValueError:
-                    pass
-                video = {"codec": s.get("codec_name", ""), "width": s.get("width", 0), "height": s.get("height", 0), "fps": round(fps, 3)}
+                fps = _pick_fps(_parse_rate(s.get("r_frame_rate")), _parse_rate(s.get("avg_frame_rate")))
+                w, h = int(s.get("width") or 0), int(s.get("height") or 0)
+                if int(round(abs(_stream_rotation(s)))) % 180 == 90:
+                    w, h = h, w
+                video = {"codec": s.get("codec_name", ""), "width": w, "height": h, "fps": fps}
             elif kind == "audio" and audio is None:
                 audio = {"codec": s.get("codec_name", ""), "rate": int(s.get("sample_rate") or 0) or 48000,
                          "channels": int(s.get("channels") or 0) or 2}
@@ -2788,37 +2895,67 @@ def probe(path):
     m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
     duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
     video = audio = None
+    in_video = False
+    rot_applied = False
     for line in out.splitlines():
-        if "Stream #" not in line:
-            continue
-        if ": Video:" in line and video is None and "attached pic" not in line:
-            codec = re.search(r"Video: (\w+)", line)
-            size = re.search(r"(\d{2,5})x(\d{2,5})", line)
-            fps = re.search(r"([\d.]+) fps", line)
-            video = {"codec": codec.group(1) if codec else "", "width": int(size.group(1)) if size else 0,
-                     "height": int(size.group(2)) if size else 0, "fps": float(fps.group(1)) if fps else 0.0}
-        elif ": Audio:" in line and audio is None:
-            codec = re.search(r"Audio: (\w+)", line)
-            rate = re.search(r"(\d+) Hz", line)
-            ch = 1 if "mono" in line else 2
-            m2 = re.search(r"(\d+) channels", line)
-            if m2:
-                ch = int(m2.group(1))
-            audio = {"codec": codec.group(1) if codec else "", "rate": int(rate.group(1)) if rate else 48000, "channels": ch}
+        if "Stream #" in line:
+            in_video = False
+            if ": Video:" in line and video is None and "attached pic" not in line:
+                codec = re.search(r"Video: (\w+)", line)
+                size = re.search(r"(\d{2,5})x(\d{2,5})", line)
+                fps = re.search(r"([\d.]+) fps", line)
+                tbr = re.search(r"([\d.]+) tbr", line)
+                raw_fps = float(fps.group(1)) if fps else 0.0
+                tbr_fps = float(tbr.group(1)) if tbr else 0.0
+                video = {"codec": codec.group(1) if codec else "", "width": int(size.group(1)) if size else 0,
+                         "height": int(size.group(2)) if size else 0, "fps": _pick_fps(tbr_fps or raw_fps, raw_fps)}
+                in_video = True
+            elif ": Audio:" in line and audio is None:
+                codec = re.search(r"Audio: (\w+)", line)
+                rate = re.search(r"(\d+) Hz", line)
+                ch = 1 if "mono" in line else 2
+                m2 = re.search(r"(\d+) channels", line)
+                if m2:
+                    ch = int(m2.group(1))
+                audio = {"codec": codec.group(1) if codec else "", "rate": int(rate.group(1)) if rate else 48000, "channels": ch}
+        elif in_video and video is not None and not rot_applied:
+            mrot = re.search(r"displaymatrix:\s*rotation of\s*(-?[\d.]+)\s*degrees", line) or re.search(r"^\s*rotate\s*:\s*(-?[\d.]+)", line)
+            if mrot:
+                if int(round(abs(float(mrot.group(1))))) % 180 == 90:
+                    video["width"], video["height"] = video["height"], video["width"]
+                rot_applied = True
     if audio is None and video is None:
         return {}
     return {"type": "video" if video else "audio", "duration": duration, "video": video, "audio": audio}
 
 
-def extract_audio(source, wav):
-    """The sound of the file as 16 kHz mono WAV (the same one the transcription hears)."""
+def extract_audio(source, wav, duration=0.0, has_audio=True):
+    """The sound of the file as 16 kHz mono WAV (the same one the transcription hears). When a
+    video has no audio stream at all (silent B-roll opened with subtitles), writes silent 16 kHz WAV."""
     wav = Path(wav)
     if wav.exists():
         return
-    tmp = wav.with_name("audio16k.tmp.wav")
+    tmp = wav.with_name(f"audio16k.{os.getpid()}.{threading.get_ident()}.tmp.wav")
+    if not has_audio:
+        import soundfile as sf
+        frames = max(1600, int(round(max(0.1, duration) * 16000)))
+        with sf.SoundFile(str(tmp), "w", samplerate=16000, channels=1, subtype="PCM_16", format="WAV") as dst:
+            rem = frames
+            zeros = np.zeros(min(rem, 160000), dtype=np.float32)
+            while rem > 0:
+                step = min(rem, len(zeros))
+                dst.write(zeros[:step])
+                rem -= step
+        os.replace(tmp, wav)
+        return
     r = subprocess.run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-i", source, "-vn", "-acodec", "pcm_s16le",
                         "-ar", "16000", "-ac", "1", str(tmp)], capture_output=True, text=True, **_RUN_FLAGS)
     if r.returncode != 0 or not tmp.exists():
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         raise RuntimeError(_("This file cannot be read."))
     os.replace(tmp, wav)
 
@@ -2836,13 +2973,26 @@ def listening_copy(source, folder):
             return str(copy)
     except OSError:
         pass
-    tmp = copy.with_name("listening.tmp.m4a")
+    tmp = copy.with_name(f"listening.{os.getpid()}.{threading.get_ident()}.tmp.m4a")
     r = subprocess.run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-i", source, "-vn", "-map", "0:a:0", "-c:a", "aac",
                         "-b:a", "160k", "-aac_pns", "0", "-movflags", "+faststart", str(tmp)],
                        capture_output=True, text=True, **_RUN_FLAGS)
     if r.returncode != 0 or not tmp.exists():
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         return source
-    os.replace(tmp, copy)
+    try:
+        os.replace(tmp, copy)
+    except OSError:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return str(copy) if copy.exists() else source
     return str(copy)
 
 
@@ -2903,7 +3053,7 @@ def read_srt(path):
         g = m.groups()
         start = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3].ljust(3, "0")) / 1000
         end = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7].ljust(3, "0")) / 1000
-        text = " ".join(re.sub(r"<[^>]+>|\{\\[^}]*\}", "", g[8]).split())
+        text = " ".join(re.sub(r"</?(?:[biu]|font\b[^>]*)>|\{\\[^}]*\}", "", g[8], flags=re.I).split())
         if text and end > start:
             cues.append((start, end, text))
     cues.sort()
@@ -2981,18 +3131,85 @@ def speech_moments(x, sr, threshold=None):
     return moments or [[0.0, total]]
 
 
-def words_of(text):
-    """The words of a text; a punctuation mark standing alone stays with its word."""
-    words, opening = [], ""
-    for m in text.split():
-        if not any(c.isalnum() for c in m):
-            if m[0] in "«“([¿¡" or not words:
-                opening += m + " "
+def _is_cjk(ch):
+    cp = ord(ch)
+    return (0x3001 <= cp <= 0x30FF or 0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF
+            or 0xF900 <= cp <= 0xFAFF or 0xFF01 <= cp <= 0xFF60)
+
+
+def _join_words(words):
+    if not words:
+        return ""
+    out = [words[0]]
+    for w in words[1:]:
+        prev = out[-1]
+        if prev and w and _is_cjk(prev[-1]) and _is_cjk(w[0]):
+            out.append(w)
+        else:
+            out.append(" " + w)
+    return "".join(out)
+
+
+def _split_cjk_chunk(chunk):
+    """Splits an unspaced CJK chunk into short highlightable words while keeping non-CJK runs intact."""
+    if not any(_is_cjk(c) for c in chunk):
+        return [chunk]
+    out, buf, mode = [], "", None
+    openers = "«“([¿¡「『（【"
+    trailers = set(PUNCTUATION + CLOSERS.strip())
+    for ch in chunk:
+        if ch in openers:
+            if buf:
+                out.append(buf)
+                buf, mode = "", None
+            buf += ch
+            mode = "open"
+        elif ch in trailers:
+            if buf:
+                buf += ch
+            elif out:
+                out[-1] += ch
             else:
-                words[-1] += " " + m
-            continue
-        words.append(opening + m)
-        opening = ""
+                buf = ch
+        elif _is_cjk(ch):
+            if mode == "latin" and buf:
+                out.append(buf)
+                buf = ""
+            buf += ch
+            mode = "cjk"
+            # two CJK characters form a natural rhythmic unit when unspaced
+            cjk_count = sum(1 for c in buf if _is_cjk(c) and c not in openers and c not in trailers)
+            if cjk_count >= 2:
+                out.append(buf)
+                buf, mode = "", None
+        else:
+            if mode == "cjk" and buf:
+                out.append(buf)
+                buf = ""
+            buf += ch
+            mode = "latin"
+    if buf:
+        if all(c in trailers for c in buf) and out:
+            out[-1] += buf
+        else:
+            out.append(buf)
+    return out or [chunk]
+
+
+def words_of(text):
+    """The words of a text; a punctuation mark standing alone stays with its word, and unspaced
+    Japanese/Chinese lines break into short units so they can be placed, wrapped and highlighted."""
+    words, opening = [], ""
+    for raw in text.split():
+        for m in _split_cjk_chunk(raw):
+            if not any(c.isalnum() or _is_cjk(c) for c in m):
+                if m[0] in "«“([¿¡「『（【" or not words:
+                    opening += m + " "
+                else:
+                    words[-1] += " " + m
+                continue
+            words.append(opening + m)
+            opening = ""
     return words
 
 
@@ -3183,11 +3400,11 @@ def install_whisper(progress, cancelled):
         if r.returncode != 0:
             raise RuntimeError(_("The transcription could not be installed: %1", (r.stdout or "")[-300:].strip() or "venv"))
     cmd = [vpy, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "--progress-bar", "off", "faster-whisper"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_RUN_FLAGS)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_popen_group_flags())
     tail = []
     for line in proc.stdout:
         if cancelled():
-            proc.kill()
+            _kill_proc(proc)
             raise Cancelled()
         line = line.strip()
         if line:
@@ -3699,16 +3916,25 @@ def fetch_python(progress, task):
 
 def system_python():
     """A Python outside the bundle, to make environments with: the one running the app, or the
-    system's (py or python on Windows). The macOS build uses only its own (fetch_python), never
-    /usr/bin/python3, whose mere call may open the Command Line Tools dialog; None until fetched."""
+    system's (py or python on Windows, skipping Microsoft Store's WindowsApps stub). The macOS
+    build uses only its own (fetch_python), never /usr/bin/python3; None until fetched."""
     if not getattr(sys, "frozen", False):
         return sys.executable
     if sys.platform == "darwin":
         return _own_python()
     for name in (("py", "python", "python3") if sys.platform == "win32" else ("python3", "python")):
         found = shutil.which(name)
-        if found:
-            return found
+        if not found:
+            continue
+        if sys.platform == "win32" and "windowsapps" in found.lower():
+            continue
+        try:
+            r = subprocess.run([found, "-c", "import sys; print(sys.version_info[0])"],
+                               capture_output=True, text=True, timeout=10, **_RUN_FLAGS)
+            if r.returncode == 0 and r.stdout.strip() == "3":
+                return found
+        except (OSError, subprocess.TimeoutExpired):
+            continue
     return None
 
 
@@ -3796,24 +4022,34 @@ def prepare_toolkit_python(packages, progress, task):
         return vpy
     what = ", ".join(re.split(r"[=<>]", p)[0] for p in packages)
     progress(_("Installing %1 (once)…", what))
-    cmd = [vpy, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "--progress-bar", "off"] + packages
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_RUN_FLAGS)
-    task["proc"] = proc
+    steps = [packages]
+    # On CPU-only Linux (no NVIDIA and no AMD ROCm), fetch the small CPU torch wheels instead of 2.5 GB of CUDA libraries
+    if (sys.platform.startswith("linux") and "torch==2.8.0" in packages
+            and not shutil.which("nvidia-smi") and not os.path.exists("/dev/kfd")):
+        torch_pkgs = [p for p in packages if p.startswith(("torch==", "torchaudio=="))]
+        rest_pkgs = [p for p in packages if p not in torch_pkgs]
+        steps = [ ["--index-url", "https://download.pytorch.org/whl/cpu"] + torch_pkgs ] + ([rest_pkgs] if rest_pkgs else [])
     tail = []
-    try:
-        for line in proc.stdout:
-            if task.get("cancelled"):
-                proc.kill()
-                raise Cancelled()
-            line = line.strip()
-            if line:
-                tail = (tail + [line])[-8:]
-                if line.startswith(("Collecting", "Downloading", "Installing")):
-                    progress(_("Installing %1 (once)…", what) + "  " + line[:60])
-        proc.wait()
-    finally:
-        task["proc"] = None
-    if proc.returncode != 0 or not python_has(vpy, packages):
+    for pkg_args in steps:
+        cmd = [vpy, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "--progress-bar", "off"] + pkg_args
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **_popen_group_flags())
+        task["proc"] = proc
+        try:
+            for line in proc.stdout:
+                if task.get("cancelled"):
+                    _kill_proc(proc)
+                    raise Cancelled()
+                line = line.strip()
+                if line:
+                    tail = (tail + [line])[-8:]
+                    if line.startswith(("Collecting", "Downloading", "Installing")):
+                        progress(_("Installing %1 (once)…", what) + "  " + line[:60])
+            proc.wait()
+        finally:
+            task["proc"] = None
+        if proc.returncode != 0:
+            raise RuntimeError(_("%1 could not be installed: %2", what, " ".join(tail)[-300:] or "pip"))
+    if not python_has(vpy, packages):
         raise RuntimeError(_("%1 could not be installed: %2", what, " ".join(tail)[-300:] or "import"))
     return vpy
 
@@ -3859,6 +4095,18 @@ def claude_places():
     """Where Claude Code's installers put the command: the native installer, npm (global,
     Homebrew, nvm, volta), the distribution."""
     home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        localapp = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        roots = [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(home, ".claude", "local"),
+            os.path.join(localapp, "Programs", "claude"),
+            os.path.join(localapp, "AnthropicClaude"),
+            os.path.join(appdata, "npm"),
+            os.path.join(home, ".volta", "bin"),
+        ]
+        return [os.path.join(r, n) for r in roots for n in ("claude.exe", "claude.cmd", "claude")]
     places = [os.path.join(home, ".local", "bin", "claude"), os.path.join(home, ".claude", "local", "claude"),
               os.path.join(home, ".npm-global", "bin", "claude"), os.path.join(home, ".volta", "bin", "claude"),
               "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"]
@@ -3939,7 +4187,7 @@ def claude_sign_in(exe, progress, task, wait=900):
     """The sign-in of Claude Code without a terminal: `claude auth login` opens the browser on
     claude.ai and waits there for the account to say yes. Returns `exe` once signed in."""
     proc = subprocess.Popen([exe, "auth", "login", "--claudeai"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace", env=claude_child_env(), **_RUN_FLAGS)
+                            stderr=subprocess.STDOUT, text=True, errors="replace", env=claude_child_env(), **_popen_group_flags())
     task["proc"] = proc
 
     waiting = _("Your browser opened on claude.ai: sign in to your Claude account and click « Authorize ». The app waits here, then goes on by itself.")
@@ -3967,20 +4215,24 @@ def claude_sign_in(exe, progress, task, wait=900):
         raise RuntimeError(_("The browser did not answer within 15 minutes. Try again."))
     finally:
         if proc.poll() is None:
-            proc.kill()
+            _kill_proc(proc)
         task["proc"] = None
 
 
 def install_claude(progress, task):
     """The native installer of Claude Code, as its site says. Returns the command found after."""
-    proc = subprocess.Popen(["bash", "-lc", CLAUDE_INSTALL], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                            env=claude_child_env(), **_RUN_FLAGS)
+    if sys.platform == "win32":
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"]
+    else:
+        cmd = ["bash", "-lc", CLAUDE_INSTALL]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                            env=claude_child_env(), **_popen_group_flags())
     task["proc"] = proc
     tail = []
     try:
         for line in proc.stdout:
             if task.get("cancelled"):
-                proc.kill()
+                _kill_proc(proc)
                 raise Cancelled()
             line = line.strip()
             if line:
@@ -3990,14 +4242,40 @@ def install_claude(progress, task):
     finally:
         task["proc"] = None
     found = find_claude()
-    if proc.returncode != 0 or not found:
-        raise RuntimeError(" ".join(tail)[-300:] or "install.sh")
+    if (proc.returncode != 0 or not found) and sys.platform == "win32" and shutil.which("npm"):
+        proc2 = subprocess.Popen(["cmd.exe", "/c", "npm", "install", "-g", "@anthropic-ai/claude-code"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                 env=claude_child_env(), **_popen_group_flags())
+        task["proc"] = proc2
+        try:
+            for line in proc2.stdout:
+                if task.get("cancelled"):
+                    _kill_proc(proc2)
+                    raise Cancelled()
+                if line.strip():
+                    tail = (tail + [line.strip()])[-6:]
+            proc2.wait()
+        finally:
+            task["proc"] = None
+        found = find_claude()
+    if not found:
+        raise RuntimeError(" ".join(tail)[-300:] or ("install.ps1" if sys.platform == "win32" else "install.sh"))
     return found
 
 
 def open_terminal(command):
     """Opens the person's terminal on `command` (the sign-in of Claude Code is interactive).
     Returns False when no terminal was found."""
+    if sys.platform == "win32":
+        try:
+            wt = shutil.which("wt")
+            if wt:
+                subprocess.Popen([wt, "cmd.exe", "/k", f'"{command}"'])
+            else:
+                subprocess.Popen(["cmd.exe", "/c", "start", "", "cmd.exe", "/k", f'"{command}"'])
+            return True
+        except OSError:
+            return False
     if sys.platform == "darwin":
         # a .command file opened by Terminal: no Apple Events (the build may not ask macOS for them)
         import shlex
@@ -4019,17 +4297,23 @@ def open_terminal(command):
     return False
 
 
+def _ollama_places():
+    if sys.platform == "win32":
+        localapp = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        prog = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        return [os.path.join(localapp, "Programs", "Ollama", "ollama.exe"), os.path.join(prog, "Ollama", "ollama.exe")]
+    return ["/usr/local/bin/ollama", "/opt/homebrew/bin/ollama", "/usr/bin/ollama",
+            "/Applications/Ollama.app/Contents/Resources/ollama",
+            os.path.expanduser("~/Applications/Ollama.app/Contents/Resources/ollama")]
+
+
 def ollama_installed_quick():
     """Ollama in one of its usual places, without asking the login shell."""
-    return any(os.path.isfile(c) for c in ("/usr/local/bin/ollama", "/opt/homebrew/bin/ollama", "/usr/bin/ollama",
-                                            "/Applications/Ollama.app/Contents/Resources/ollama",
-                                            os.path.expanduser("~/Applications/Ollama.app/Contents/Resources/ollama"))) or bool(shutil.which("ollama"))
+    return any(os.path.isfile(c) for c in _ollama_places()) or bool(shutil.which("ollama"))
 
 
 def find_ollama():
-    places = ["/usr/local/bin/ollama", "/opt/homebrew/bin/ollama", "/usr/bin/ollama",
-              "/Applications/Ollama.app/Contents/Resources/ollama", os.path.expanduser("~/Applications/Ollama.app/Contents/Resources/ollama")]
-    for c in places:
+    for c in _ollama_places():
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     return shutil.which("ollama") or (None if sys.platform == "win32" else login_shell_which("ollama"))
@@ -4070,8 +4354,18 @@ def ram_mb():
     try:
         if sys.platform == "darwin":
             return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout.strip() or 0) // 2 ** 20
-        if sys.platform != "win32":
-            for line in open("/proc/meminfo"):
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in
+                            ("total", "avail", "total_page", "avail_page", "total_virtual", "avail_virtual", "avail_extended")]
+            st = Status()
+            st.length = ctypes.sizeof(Status)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return int(st.total) // 2 ** 20
+        with open("/proc/meminfo") as f:
+            for line in f:
                 if line.startswith("MemTotal:"):
                     return int(line.split()[1]) // 1024
     except Exception:
@@ -4081,10 +4375,22 @@ def ram_mb():
 
 def vram_mb():
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
-        return int(out.stdout.strip().splitlines()[0]) if out.returncode == 0 and out.stdout.strip() else 0
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, **_RUN_FLAGS)
+        if out.returncode == 0 and out.stdout.strip():
+            return int(out.stdout.strip().splitlines()[0])
     except Exception:
-        return 0
+        pass
+    if sys.platform.startswith("linux"):
+        best = 0
+        for p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+            try:
+                best = max(best, int(Path(p).read_text().strip()) // 2 ** 20)
+            except (OSError, ValueError):
+                pass
+        if best:
+            return best
+    return 0
 
 
 def recommended_model(ram, vram=0):
@@ -4327,7 +4633,8 @@ try:
                     time.sleep(delays.pop(0))
 
         def _once(self, cmd, prompt, env, tool, _re, _sp, NS):
-            r = _sp.run(cmd, input=prompt, capture_output=True, text=True, env=env, cwd=self.work, timeout=1800)
+            flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+            r = _sp.run(cmd, input=prompt, capture_output=True, text=True, env=env, cwd=self.work, timeout=1800, **flags)
             if r.returncode != 0:
                 raise RuntimeError("claude: " + (r.stderr or r.stdout or "")[-300:].strip())
             data = json.loads(r.stdout)
@@ -4336,10 +4643,20 @@ try:
                 raise RuntimeError("claude: " + text[:300])
             if tool:
                 body = _re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text.strip())
-                a, b = body.find("{"), body.rfind("}")
-                if a < 0 or b <= a:
+                dec = json.JSONDecoder()
+                obj = None
+                pos = body.find("{")
+                while pos >= 0:
+                    try:
+                        cand, _end = dec.raw_decode(body[pos:])
+                        if isinstance(cand, dict):
+                            obj = cand
+                            break
+                    except ValueError:
+                        pass
+                    pos = body.find("{", pos + 1)
+                if obj is None:
                     raise ValueError("no JSON object in the answer")
-                obj = json.loads(body[a:b + 1])
                 return NS(content=[NS(type="tool_use", name=tool["name"], input=obj)], stop_reason="tool_use")
             return NS(content=[NS(type="text", text=text)], stop_reason="end_turn")
 
@@ -4418,13 +4735,13 @@ def run_bridge(task, job, folder, on_message=None, python=None, env_extra=None):
     write_json(job_file, job)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", **(env_extra or {}))
     proc = subprocess.Popen([python or toolkit_python(), str(script), str(job_file)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace", env=env, **_RUN_FLAGS)
+                            text=True, errors="replace", env=env, **_popen_group_flags())
     task["proc"] = proc
     result, error, tail = None, "", []
     try:
         for line in proc.stdout:
             if task.get("cancelled"):
-                proc.kill()
+                _kill_proc(proc)
                 break
             line = line.rstrip()
             if line.startswith("@@ "):
@@ -4445,6 +4762,8 @@ def run_bridge(task, job, folder, on_message=None, python=None, env_extra=None):
                     on_message({"line": line})
         proc.wait()
     finally:
+        if proc.stdout:
+            proc.stdout.close()
         task["proc"] = None
     if task.get("cancelled"):
         raise Cancelled()
@@ -4482,7 +4801,7 @@ def segments_from_tokens(tokens):
         seg["end"] = f
         after_pause = False
     for seg in segs:
-        seg["text"] = " ".join(w["word"] for w in seg["words"])
+        seg["text"] = _join_words([w["word"] for w in seg["words"]])
         del seg["_s"]
     return segs
 
@@ -4540,15 +4859,19 @@ def tokens_in_edit(tokens, cuts):
 
 def two_lines(text):
     """A cue of more than one line is cut at the space nearest its middle, after a punctuation
-    mark when one is near."""
+    mark when one is near (or at a CJK boundary when the language writes without spaces)."""
     if len(text) <= MAX_LINE:
         return text
     mid = len(text) / 2.0
     spaces = [i for i, c in enumerate(text) if c == " "]
-    if not spaces:
+    if spaces:
+        best = min(spaces, key=lambda i: abs(i - mid) - (6 if text[i - 1] in PUNCTUATION else 0))
+        return text[:best].rstrip() + "\n" + text[best + 1:].lstrip()
+    cjk_cuts = [i for i in range(1, len(text)) if _is_cjk(text[i - 1]) or _is_cjk(text[i])]
+    if not cjk_cuts:
         return text
-    best = min(spaces, key=lambda i: abs(i - mid) - (6 if text[i - 1] in PUNCTUATION else 0))
-    return text[:best].rstrip() + "\n" + text[best + 1:].lstrip()
+    best = min(cjk_cuts, key=lambda i: abs(i - mid) - (6 if text[i - 1] in PUNCTUATION else 0))
+    return text[:best] + "\n" + text[best:]
 
 
 def simple_cues(tokens):
@@ -4562,7 +4885,8 @@ def simple_cues(tokens):
             cur = None
             continue
         if cur:
-            text = cur[2] + " " + t
+            sep = "" if cur[2] and t and _is_cjk(cur[2][-1]) and _is_cjk(t[0]) else " "
+            text = cur[2] + sep + t
             fresh = (d - cur[1] >= 2.0 or len(text) > 2 * MAX_LINE or f - cur[0] > MAX_CUE
                      or (s != cur[3] and (d - cur[1] >= 0.9 or len(cur[2]) >= 2 * MAX_LINE - 12)))
             if not fresh:
@@ -4600,7 +4924,11 @@ def make_cues(tokens, language, toolkit, task, folder):
 
 
 def srt_text(cues):
-    return "".join(f"{k + 1}\n{hmsm(a).replace('.', ',')} --> {hmsm(b).replace('.', ',')}\n{text}\n\n" for k, (a, b, text) in enumerate(cues))
+    blocks = []
+    for k, (a, b, text) in enumerate(cues):
+        clean = "\n".join(line.strip() for line in str(text).splitlines() if line.strip()) or "—"
+        blocks.append(f"{k + 1}\n{hmsm(a).replace('.', ',')} --> {hmsm(b).replace('.', ',')}\n{clean}\n\n")
+    return "".join(blocks)
 
 
 def scale_style(style, width, height):
@@ -4617,8 +4945,9 @@ def scale_style(style, width, height):
 
 
 def filter_path(path):
-    """A path inside an ffmpeg filter: forward slashes, the colon and the quote escaped."""
-    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    """A path inside an ffmpeg single-quoted filter option: forward slashes, colons escaped, and
+    any apostrophe closed, escaped outside single quotes, and reopened ('O'\\''Connor')."""
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\\\\\''")
 
 
 # Instagram-like captions (1.6.0): the style the short videos of 2025-2026 share — a few big words
@@ -4660,10 +4989,11 @@ def caption_cards(tokens):
 
 
 def _ass_time(t):
-    t = max(0.0, t)
-    h, rest = divmod(t, 3600)
-    m, sec = divmod(rest, 60)
-    return f"{int(h)}:{int(m):02d}:{sec:05.2f}"
+    cs = max(0, int(round(max(0.0, t) * 100)))
+    h, r = divmod(cs, 360000)
+    m, r = divmod(r, 6000)
+    s, c = divmod(r, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
 
 
 def captions_ass(tokens, width, height):
@@ -4682,20 +5012,31 @@ def captions_ass(tokens, width, height):
          f"Style: Captions,{CAPTION_FONT},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{ml},{ml},{mv},1",
          "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     cards = caption_cards(tokens)
+    prev_end = 0.0
     for k, card in enumerate(cards):
-        start = card[0][1]
+        start = max(card[0][1], prev_end)
+        next_start = cards[k + 1][0][1] if k + 1 < len(cards) else None
         end = card[-1][2] + CAPTION_HOLD
-        if k + 1 < len(cards):
-            end = min(end, cards[k + 1][0][1])
-        end = max(end, card[-1][2])
+        if next_start is not None:
+            end = min(end, next_start)
+        end = max(end, card[-1][2], start + 0.01 * len(card))
         at = start
         for i, (word, d, f) in enumerate(card):
             a = at
             b = card[i + 1][1] if i + 1 < len(card) else end
             b = max(b, a + 0.05)
+            if next_start is not None and next_start > a + 0.01:
+                b = min(b, next_start)
             at = b
-            text = " ".join(("{\\c" + CAPTION_ACCENT + "}" + w + "{\\c&HFFFFFF&}") if j == i else w for j, (w, _d, _f) in enumerate(card))
+            parts = []
+            for j, (w, _d, _f) in enumerate(card):
+                styled = ("{\\c" + CAPTION_ACCENT + "}" + w + "{\\c&HFFFFFF&}") if j == i else w
+                if j > 0 and not (_is_cjk(card[j - 1][0][-1]) and _is_cjk(w[0])):
+                    parts.append(" ")
+                parts.append(styled)
+            text = "".join(parts)
             L.append(f"Dialogue: 0,{_ass_time(a)},{_ass_time(b)},Captions,,0,0,0,,{text}")
+        prev_end = at
     return "\n".join(L) + "\n"
 
 
@@ -5028,6 +5369,11 @@ def download_align_model(lang, task=None, say=None):
         if path.endswith(".onnx") and h.hexdigest() != sha:
             os.unlink(part)
             raise RuntimeError("SHA-256")
+        if path.endswith(".json"):
+            cfg_check = read_json(part)
+            if not isinstance(cfg_check, dict) or "labels" not in cfg_check or "blank" not in cfg_check:
+                os.unlink(part)
+                raise RuntimeError("align config")
         os.replace(part, path)
     return True
 
@@ -5182,6 +5528,11 @@ def place_joins(project_dir, wav, tokens, ks, lang, task=None, say=None):
                 x = snd.read(max(1, int((b - a) * sr)), dtype="float32", always_2d=True).mean(axis=1)
                 if sr != 16000:
                     continue
+                # wav2vec2 CTC labels hold letters, not digits: skip joins bordering numerals so
+                # neighbouring words are not stretched across the spoken number
+                if any(ch.isdigit() for ch in (tokens[k][0] or "") + (tokens[k + 1][0] or "")):
+                    saved["joins"][_join_key(tokens, k)] = None
+                    continue
                 spans = dict(zip(idx, aligner.align(x, [tokens[m][0] for m in idx])))
                 e, s = spans.get(k), spans.get(k + 1)
                 # a sound that the model cannot place (music, another voice): no join, the usual search
@@ -5246,8 +5597,8 @@ def compute_cuts(wav, tokens, ranges, fade, duration, inverse=False, estimated=F
                 if bounds and (i - 1) in bounds:
                     # the words placed on the sound: between the end of the one before and the start of this one
                     e, s = bounds[i - 1]
-                    hi = s - ALIGN_START_MARGIN
-                    lo = min(hi, e)
+                    hi = max(0.0, s - ALIGN_START_MARGIN)
+                    lo = max(0.0, min(hi, e))
                     d = cut_point(sound, lo, hi, (lo + hi) / 2.0)
             # the end, the same way after the last kept token
             if j == n - 1:
@@ -5271,9 +5622,14 @@ def compute_cuts(wav, tokens, ranges, fade, duration, inverse=False, estimated=F
                 f = end_media
             if cuts and d < cuts[-1]["f"]:
                 # the two cuts crossed over a short removal: one cut, at the quietest instant between them
+                if f - cuts[-1]["d"] < 0.10:
+                    cuts[-1]["f"] = max(cuts[-1]["f"], f)
+                    cuts[-1]["range"][1] = j
+                    cuts[-1]["vo"] = bool(fade_out)
+                    continue
                 lo, hi = d, cuts[-1]["f"]
                 middle = cut_point(sound, lo, hi, (lo + hi) / 2.0)
-                middle = min(max(middle, cuts[-1]["d"] + 0.05), f)
+                middle = min(max(middle, cuts[-1]["d"] + 0.05), max(cuts[-1]["d"] + 0.05, f - 0.05))
                 cuts[-1]["f"] = d = middle
             if f - d < 0.05:
                 continue
@@ -5310,15 +5666,18 @@ def compute_cuts(wav, tokens, ranges, fade, duration, inverse=False, estimated=F
 
 def audio_offset(source):
     """Where the sound starts against the file's own clock (the pictures' -ss), in seconds."""
-    try:
-        r = subprocess.run([ffprobe_exe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time:format=start_time",
-                            "-of", "json", str(source)], capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
-        info = json.loads(r.stdout or "{}")
-        a = float((info.get("streams") or [{}])[0].get("start_time") or 0.0)
-        f = float((info.get("format") or {}).get("start_time") or 0.0)
-        return max(-1.0, min(1.0, a - f))
-    except Exception:
-        return 0.0
+    fp = ffprobe_exe()
+    if fp:
+        try:
+            r = subprocess.run([fp, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time:format=start_time",
+                                "-of", "json", str(source)], capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
+            info = json.loads(r.stdout or "{}")
+            a = float((info.get("streams") or [{}])[0].get("start_time") or 0.0)
+            f = float((info.get("format") or {}).get("start_time") or 0.0)
+            return max(-1.0, min(1.0, a - f))
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def decode_sound(task, source, target, rate=None, channels=None):
@@ -5416,9 +5775,12 @@ def on_frames(cuts, fps, duration=0.0):
     subtitles, the log and the edit list stay true to the end."""
     if not fps or fps <= 0:
         return cuts
+    fps = min(120.0, max(1.0, float(fps)))
     out, last = [], 0
-    end = int(duration * fps + 1e-6) if duration > 0 else None      # the last whole picture
+    end = max(1, int(duration * fps + 1e-6)) if duration > 0 else None      # the last whole picture
     for c in cuts:
+        if end is not None and last >= end:
+            break
         c = dict(c)
         n = max(int(round(c["d"] * fps)), last)
         e = int(round(c["f"] * fps))
@@ -5434,14 +5796,34 @@ def on_frames(cuts, fps, duration=0.0):
     return out
 
 
-def piece_length(path):
-    """The length of an encoded piece as the join will count it."""
-    r = subprocess.run([ffprobe_exe(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                       capture_output=True, text=True, timeout=120, **_RUN_FLAGS)
-    try:
-        return float(r.stdout.strip())
-    except ValueError:
-        raise RuntimeError(_("This file cannot be read."))
+def piece_length(path, fallback=None):
+    """The length of an encoded piece as the join will count it (with an ffmpeg fallback when
+    ffprobe is absent, as in the Windows and Level-1 macOS bundles)."""
+    fp = ffprobe_exe()
+    if fp:
+        try:
+            r = subprocess.run([fp, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                               capture_output=True, text=True, timeout=120, **_RUN_FLAGS)
+            val = float(r.stdout.strip())
+            if val > 0:
+                return val
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    ff = ffmpeg_exe()
+    if ff:
+        try:
+            r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", str(path)],
+                               capture_output=True, text=True, timeout=120, **_RUN_FLAGS)
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+            if m:
+                val = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                if val > 0:
+                    return val
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    if fallback is not None and fallback > 0:
+        return float(fallback)
+    raise RuntimeError(_("This file cannot be read."))
 
 
 # ------------------------------------------------------------------------------------------
@@ -5455,12 +5837,12 @@ class Cancelled(Exception):
 def _run_ffmpeg(cmd, task, log, on_time=None):
     cmd = cmd[:1] + ["-nostdin", "-v", "error", "-progress", "pipe:1", "-nostats"] + cmd[1:]
     with open(log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, **_RUN_FLAGS)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, **_popen_group_flags())
     task["proc"] = proc
     try:
         for line in proc.stdout:
             if task.get("cancelled"):
-                proc.kill()
+                _kill_proc(proc)
                 break
             if on_time and line.startswith("out_time_us="):
                 try:
@@ -5469,6 +5851,8 @@ def _run_ffmpeg(cmd, task, log, on_time=None):
                     pass
         proc.wait()
     finally:
+        if proc.stdout:
+            proc.stdout.close()
         task["proc"] = None
     if task.get("cancelled"):
         raise Cancelled()
@@ -5579,7 +5963,7 @@ def finish_sound(task, toolkit, src, fmt, channels, folder, share=(0.0, 1.0), py
     try:
         free_gpu(task)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                                env=env, cwd=toolkit, **_RUN_FLAGS)
+                                env=env, cwd=toolkit, **_popen_group_flags())
     except BaseException:
         if lock:
             lock.close()
@@ -5590,7 +5974,7 @@ def finish_sound(task, toolkit, src, fmt, channels, folder, share=(0.0, 1.0), py
     try:
         for line in proc.stdout:
             if task.get("cancelled"):
-                proc.kill()
+                _kill_proc(proc)
                 break
             line = line.strip()
             if not line:
@@ -5603,6 +5987,8 @@ def finish_sound(task, toolkit, src, fmt, channels, folder, share=(0.0, 1.0), py
                 task["message"] = _("Sound: %1", _(FINISH_STEPS.get(k, "")))
         proc.wait()
     finally:
+        if proc.stdout:
+            proc.stdout.close()
         task["proc"] = None
         if lock:
             lock.close()
@@ -5658,31 +6044,60 @@ def sound_summary(report):
     return L
 
 
-def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(), square=False, finish=None):
-    """One intermediate file per piece (x264 picture + raw sound), then one join: the picture is
-    copied as it is, the sound encoded once. With `burn` = (srt, style) the subtitles are drawn
-    into the picture at the join (encoded once more, as traduire.py burns them); `tracks` =
-    [(language, srt), …] go into the MP4 as subtitle tracks one can switch on. `square` takes
-    the centre of the picture as a 1:1 square (each piece, before its fades). `finish` =
-    {toolkit, channels} hands the joined sound to finaliser.py: the join is then a MOV with the
-    raw sound, finished into an MP4, and the tracks are added in a last copy."""
+def _make_work_tmp():
+    """Scratch folder under DATA_DIR/tmp (outside cloud-synced folders such as kDrive/OneDrive/iCloud)."""
+    root = Path(DATA_DIR) / "tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for stale in root.glob("edit_*"):
+        try:
+            if stale.is_dir() and now - stale.stat().st_mtime > 24 * 3600:
+                shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="edit_", dir=str(root)))
+
+
+def _atomic_replace(src, dst):
+    """Atomic rename with brief retries for transient Windows / cloud-sync file-scanner locks."""
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
+def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(), square=False, finish=None,
+                  has_audio=True, audio_channels=2):
+    """One intermediate file per piece (x264 CFR picture), then one join: the picture is copied as
+    it is, the sound encoded once. Intermediates live in DATA_DIR/tmp and are unlinked as soon as
+    consumed so cloud-synced output folders never upload multi-GB scratch files."""
     ff = ffmpeg_exe()
-    total = sum(c["f"] - c["d"] for c in cuts)
-    tmp = Path(tempfile.mkdtemp(prefix="edit_", dir=str(out.parent)))
+    total = max(0.001, sum(c["f"] - c["d"] for c in cuts))
+    tmp = _make_work_tmp()
+    if not has_audio:
+        finish = None
     share = 0.6 if burn else 0.96
     if finish:
         share *= 0.55
     sub = None
     try:
-        task["message"] = _("Reading the sound")
         decoded = tmp / "original.wav"
-        decode_sound(task, source, decoded, 48000, 2)
-        offset = audio_offset(source)
+        offset = 0.0
+        if has_audio:
+            task["message"] = _("Reading the sound")
+            decode_sound(task, source, decoded, 48000, min(2, max(1, int(audio_channels or 2))))
+            offset = audio_offset(source)
         done, pieces = 0.0, []
         for k, c in enumerate(cuts):
             dur = c["f"] - c["d"]
             task["message"] = _("Piece %1 of %2", k + 1, len(cuts))
-            vf = [SQUARE_FILTER] if square else []
+            vf = [f"fps={c['fps']:.6f}"] if c.get("frames") else []
+            if square:
+                vf.append(SQUARE_FILTER)
             if image_fade and fade > 0:
                 fv = min(fade, dur / 2.0)
                 if c.get("vi", True):
@@ -5691,11 +6106,13 @@ def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(
                     vf.append(f"fade=t=out:st={dur - fv:.3f}:d={fv:.3f}")
             piece = tmp / f"piece_{k:04d}.mkv"
             if c.get("frames"):
-                # a whole number of pictures from the one at d (sought a quarter of a picture before it)
-                cmd = [ff, "-y", "-ss", f"{max(0.0, c['d'] - 0.25 / c['fps']):.6f}", "-i", source,
+                # a whole number of CFR pictures from the one at d + offset (sought a quarter of a picture before it)
+                ss = max(0.0, c["d"] + offset - 0.25 / c["fps"])
+                cmd = [ff, "-y", "-ss", f"{ss:.6f}", "-i", source,
                        "-frames:v", str(c["frames"]), "-map", "0:v:0", "-an"]
             else:
-                cmd = [ff, "-y", "-ss", f"{c['d']:.3f}", "-i", source, "-t", f"{dur:.3f}", "-map", "0:v:0", "-an"]
+                ss = max(0.0, c["d"] + offset)
+                cmd = [ff, "-y", "-ss", f"{ss:.3f}", "-i", source, "-t", f"{dur:.3f}", "-map", "0:v:0", "-an"]
             if vf:
                 cmd += ["-vf", ",".join(vf)]
             cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", str(piece)]
@@ -5710,25 +6127,32 @@ def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(
         # the sound of each piece lasts exactly as long as its pictures: the join stays in sync
         task["message"] = _("Joining")
         sound = tmp / "edit.wav"
-        edit_sound(task, decoded, cuts, [piece_length(p) for p in pieces], sound, offset, share=(share * 0.97, share))
-        decoded.unlink()
+        if has_audio:
+            lengths = [piece_length(p, fallback=cuts[idx]["f"] - cuts[idx]["d"]) for idx, p in enumerate(pieces)]
+            # original.wav and audio16k.wav both start at audio packet 0, so edit_sound uses offset=0.0
+            edit_sound(task, decoded, cuts, lengths, sound, 0.0, share=(share * 0.97, share))
+            decoded.unlink()
         lst = tmp / "list.txt"
         with open(lst, "w", encoding="utf-8") as f:
             for p in pieces:
                 f.write("file '" + str(p).replace("'", "'\\''") + "'\n")
         partial = out.with_name(out.stem + ".partial" + out.suffix)
         joined = tmp / "joined.mov" if finish else partial
-        cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(sound)]
+        cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", str(lst)]
+        if has_audio:
+            cmd += ["-i", str(sound)]
+        first_sub_idx = 2 if has_audio else 1
         if not finish:
             for _lang, srt in tracks:
                 cmd += ["-i", str(srt)]
-        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-map", "0:v:0"]
+        if has_audio:
+            cmd += ["-map", "1:a:0"]
         if not finish:
             for k in range(len(tracks)):
-                cmd += ["-map", f"{k + 2}:0"]
+                cmd += ["-map", f"{k + first_sub_idx}:0"]
         if burn:
-            # ffmpeg's filter parser is picky about paths: a copy with a plain name (as traduire.py)
-            sub = Path(tempfile.mkdtemp(prefix="subs_")) / ("subs" + Path(burn[0]).suffix.lower())
+            sub = tmp / ("subs" + Path(burn[0]).suffix.lower())
             shutil.copy2(burn[0], sub)
             vf = f"subtitles='{filter_path(sub)}'"
             if burn[1]:
@@ -5742,7 +6166,8 @@ def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(
         if finish:
             cmd += ["-c:a", "pcm_s16le", str(joined)]
         else:
-            cmd += ["-c:a", "aac", "-b:a", "192k"]
+            if has_audio:
+                cmd += ["-c:a", "aac", "-b:a", "192k"]
             if tracks:
                 cmd += ["-c:s", "mov_text"]
                 for k, (lang, _srt) in enumerate(tracks):
@@ -5751,9 +6176,23 @@ def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(
         join_end = share + (1.0 - share) * (0.3 if finish else 1.0)
         try:
             _run_ffmpeg(cmd, task, str(tmp / "ffmpeg.log"), lambda t: task.update(progress=share + (join_end - share) * min(t / total, 1.0)))
+            for p in pieces:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            if sound.exists():
+                try:
+                    sound.unlink()
+                except OSError:
+                    pass
             if finish:
                 finished, report = finish_sound(task, finish["toolkit"], joined, "mp4", finish["channels"], tmp, share=(join_end, 0.98),
                                                 python=finish.get("python"), path_first=finish.get("path_first"))
+                try:
+                    joined.unlink()
+                except OSError:
+                    pass
                 task["sound"] = report
                 task["message"] = _("Joining")
                 cmd = [ff, "-y", "-i", str(finished)]
@@ -5769,25 +6208,26 @@ def produce_video(task, source, cuts, fade, image_fade, out, burn=None, tracks=(
                         cmd += [f"-metadata:s:s:{k}", "language=" + ISO3.get(lang, "und")]
                 cmd += ["-movflags", "+faststart", str(partial)]
                 _run_ffmpeg(cmd, task, str(tmp / "ffmpeg.log"))
-            os.replace(partial, out)
+            _atomic_replace(partial, out)
         finally:
             if partial.exists():
-                partial.unlink()
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-        if sub is not None:
-            shutil.rmtree(sub.parent, ignore_errors=True)
 
 
 def produce_audio(task, source, cuts, audio, fmt, out, finish=None):
-    """The sound is decoded once, the edit made from it to the sample (see edit_sound), then
-    encoded. With `finish` = {toolkit, channels} the edit goes to finaliser.py first, which
-    finishes it and encodes it in `fmt`."""
+    """The sound is decoded once, the edit made from it to the sample (see edit_sound, RF64 float),
+    then encoded — or handed directly to finaliser.py without a redundant 4 GB-limited WAV copy."""
     ff = ffmpeg_exe()
+    audio = audio or {}
     codec = {"mp3": ["-c:a", "libmp3lame", "-b:a", "192k"], "m4a": ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
-             "wav": ["-c:a", "pcm_s16le"]}[fmt]
+             "wav": ["-c:a", "pcm_s16le", "-rf64", "auto"]}[fmt]
     partial = out.with_name(out.stem + ".partial" + out.suffix)
-    tmp = Path(tempfile.mkdtemp(prefix="edit_", dir=str(out.parent)))
+    tmp = _make_work_tmp()
     taking = 0.55 if finish else 0.97
     try:
         task["message"] = _("Reading the sound")
@@ -5799,18 +6239,23 @@ def produce_audio(task, source, cuts, audio, fmt, out, finish=None):
         decoded.unlink()
         task["message"] = _("Encoding")
         if finish:
-            joined = tmp / "joined.wav"
-            _run_ffmpeg([ff, "-y", "-i", str(sound), "-c:a", "pcm_f32le", str(joined)], task, str(tmp / "ffmpeg.log"))
-            finished, report = finish_sound(task, finish["toolkit"], joined, fmt, finish["channels"], tmp, share=(taking, 0.99),
+            finished, report = finish_sound(task, finish["toolkit"], sound, fmt, finish["channels"], tmp, share=(taking, 0.99),
                                             python=finish.get("python"), path_first=finish.get("path_first"))
+            try:
+                sound.unlink()
+            except OSError:
+                pass
             task["sound"] = report
-            os.replace(finished, partial)
+            _atomic_replace(finished, partial)
         else:
             _run_ffmpeg([ff, "-y", "-i", str(sound)] + codec + [str(partial)], task, str(tmp / "ffmpeg.log"))
-        os.replace(partial, out)
+        _atomic_replace(partial, out)
     finally:
         if partial.exists():
-            partial.unlink()
+            try:
+                partial.unlink()
+            except OSError:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -5994,10 +6439,17 @@ def read_json(path, default=None):
 def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        _atomic_replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def project_dir(source):
@@ -6458,6 +6910,10 @@ class Page(QtWidgets.QTextEdit):
 
     def rebuild(self):
         """The text from the tokens: a paragraph per sentence or long pause, its time in front."""
+        bar = self.verticalScrollBar()
+        keep_scroll = len(self.spans) == len(self.tokens) and len(self.tokens) > 0
+        top_tok = self.token_at(QtCore.QPoint(GUTTER + 16, 16)) if keep_scroll else -1
+        old_ratio = (bar.value() / bar.maximum()) if (keep_scroll and bar.maximum() > 0) else 0.0
         self.clear()
         self.spans = [None] * len(self.tokens)
         self.painted = [None] * len(self.tokens)
@@ -6530,6 +6986,14 @@ class Page(QtWidgets.QTextEdit):
             prev_sentence, prev_end = s, f
         self.paint(0, len(self.tokens) - 1)
         cur.endEditBlock()
+        if keep_scroll:
+            if 0 <= top_tok < len(self.spans) and self.spans[top_tok]:
+                tc = QtGui.QTextCursor(doc)
+                tc.setPosition(self.spans[top_tok][0])
+                rect = self.cursorRect(tc)
+                bar.setValue(max(0, bar.value() + rect.top() - 16))
+            elif old_ratio > 0 and bar.maximum() > 0:
+                bar.setValue(int(round(old_ratio * bar.maximum())))
 
     def plain_text(self):
         """The transcript as paragraphs, without the passages without words."""
@@ -6537,23 +7001,23 @@ class Page(QtWidgets.QTextEdit):
         for t, d, f, sn in self.tokens:
             if t is None:
                 if cur:
-                    paras.append(" ".join(cur))
+                    paras.append(_join_words(cur))
                     cur, chars = [], 0
                 continue
             gap = d - prev_end
             new_sentence = sn != prev_sentence
             if cur and starts_paragraph(gap, new_sentence, chars):
-                paras.append(" ".join(cur))
+                paras.append(_join_words(cur))
                 cur, chars = [], 0
             cur.append(t)
             chars += len(t) + 1
             prev_sentence, prev_end = sn, f
         if cur:
-            paras.append(" ".join(cur))
+            paras.append(_join_words(cur))
         return "\n\n".join(p.replace("\u00a0", " ") for p in paras) + "\n"
 
     # ---- painting ----
-    PLAIN = (False, False, False, False, False, False)
+    PLAIN = (0, False, False, False, False, False, False, False)
 
     def paint(self, a, b):
         """The words of [a, b] shown as they are now. Only the words whose look changes are touched,
@@ -6652,9 +7116,14 @@ class Page(QtWidgets.QTextEdit):
         if editing:
             cur.endEditBlock()
 
-    def set_mode(self, mode):
+    def set_mode(self, mode, push_undo=False):
         self.mode = mode
-        if mode == "cut" and len(self.sel):
+        if mode == "cut" and len(self.sel) and (self.sel == STRUCK).any():
+            if push_undo:
+                self.history.append(self.sel.copy())
+                if len(self.history) > 200:
+                    self.history.pop(0)
+                self.future = []
             # what was struck out of a kept passage is kept once the highlighting means "cut"
             self.sel[self.sel == STRUCK] = 0
         self.paint(0, len(self.tokens) - 1)
@@ -6864,6 +7333,14 @@ class Page(QtWidgets.QTextEdit):
             return
         bar = self.verticalScrollBar()
         bar.setValue(bar.value() + self.scroll_dir * 12)
+        pos = self.viewport().mapFromGlobal(QtGui.QCursor.pos())
+        i = self.token_at(pos)
+        if i >= 0 and i != self.tail:
+            self.tail = i
+            if self.tail != self.anchor:
+                self.dragged = True
+            if self.dragged:
+                self.show_preview(min(self.anchor, self.tail), max(self.anchor, self.tail))
 
     def show_preview(self, a, b):
         pa, pb = self.preview
@@ -7228,9 +7705,6 @@ class CueEditor(QtWidgets.QWidget):
         row.addWidget(main._btn(_("Re-cut from the text"), self.recut.emit, kind="paper"))
         row.addWidget(main._btn(_("Shorten what reads too fast…"), self.shorten.emit, kind="paper"))
         row.addStretch(1)
-        self.count = QtWidgets.QLabel("")
-        self.count.setObjectName("muted")
-        row.addWidget(self.count)
         v.addLayout(row)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
@@ -7238,6 +7712,12 @@ class CueEditor(QtWidgets.QWidget):
         row.addWidget(main._btn(_("Merge with the next"), self.merge_next, kind="paper", tip="Ctrl+J"))
         row.addWidget(main._btn(_("Delete"), self.delete_cues, kind="paper", tip="Del"))
         row.addStretch(1)
+        self.count = QtWidgets.QLabel("")
+        self.count.setObjectName("muted")
+        row.addWidget(self.count)
+        v.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
         for which, name in ((0, _("Start")), (1, _("End"))):
             row.addWidget(main._btn(name + " −", lambda _c=False, w=which: self.nudge(w, -NUDGE), kind="paper", tip=f"{name} −{NUDGE:g} s"))
             row.addWidget(main._btn(name + " +", lambda _c=False, w=which: self.nudge(w, NUDGE), kind="paper", tip=f"{name} +{NUDGE:g} s"))
@@ -7245,6 +7725,7 @@ class CueEditor(QtWidgets.QWidget):
                                     kind="paper", tip=_("Start here") if which == 0 else _("End here")))
             if which == 0:
                 row.addSpacing(10)
+        row.addStretch(1)
         v.addLayout(row)
         hint = QtWidgets.QLabel(_("Enter splits the subtitle at the cursor, Shift+Enter breaks the line, Tab goes to the next one. A click on a subtitle plays from there; the buttons move its edges by a tenth of a second, or to the instant being played."))
         hint.setObjectName("muted")
@@ -7274,6 +7755,14 @@ class CueEditor(QtWidgets.QWidget):
             s.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
             s.activated.connect(fn)
         self.refont()
+
+    def commit_active(self):
+        """Flushes an in-progress cell edit before exporting, saving, or switching views."""
+        if self.table.state() == QtWidgets.QAbstractItemView.EditingState:
+            ed = self.table.focusWidget()
+            if ed is not None:
+                self.delegate.commitData.emit(ed)
+                self.delegate.closeEditor.emit(ed, QtWidgets.QAbstractItemDelegate.NoHint)
 
     # ---- what is shown ----
     def set_cues(self, cues, original, edited):
@@ -7402,10 +7891,14 @@ class CueEditor(QtWidgets.QWidget):
         if text is None:
             text = " ".join(cur.split())
             spaces = [i for i, ch in enumerate(text) if ch == " "]
-            if not spaces:
-                return
-            pos = min(spaces, key=lambda i: abs(i - len(text) / 2.0))
-        if 0 < pos < len(text) and not text[pos - 1].isspace() and not text[pos].isspace():
+            if spaces:
+                pos = min(spaces, key=lambda i: abs(i - len(text) / 2.0))
+            else:
+                cjk_cuts = [i for i in range(1, len(text)) if _is_cjk(text[i - 1]) or _is_cjk(text[i])]
+                if not cjk_cuts:
+                    return
+                pos = min(cjk_cuts, key=lambda i: abs(i - len(text) / 2.0) - (4 if text[i - 1] in PUNCTUATION else 0))
+        elif 0 < pos < len(text) and not text[pos - 1].isspace() and not text[pos].isspace() and not (_is_cjk(text[pos - 1]) or _is_cjk(text[pos])):
             # inside a word: the cut goes to the nearest space before it (after it when there is none)
             before = max(text.rfind(" ", 0, pos), text.rfind("\n", 0, pos))
             after = min(i for i in (text.find(" ", pos), text.find("\n", pos), len(text)) if i >= 0)
@@ -7508,22 +8001,39 @@ class Main(QtWidgets.QMainWindow):
         self.setup_active = None       # the getting-started row whose job runs, while one does
         self.setup_probe = {}
         self.setup_ok = {}             # the real tests that passed on this page: "ollama", "claude_code", "claude"
+        self.setup_return = None
+        self.probing_setup = False
+        self.selection_origin = None
+        self._project_burn = None
+        self._loading_view = False
         self.setWindowTitle("Reader's Video Editor")
         self.setAcceptDrops(True)
         self.resize(1200, 780)
         self._build()
         self.apply_style()
         self.show_home()
-        if source and source.endswith(PROJECT_EXT):
+        if source and is_url(source):
+            QtCore.QTimer.singleShot(0, lambda: self.open_url(source, srt))
+        elif source and source.endswith(PROJECT_EXT):
             QtCore.QTimer.singleShot(0, lambda: self.open_project_file(source))
         elif source:
             QtCore.QTimer.singleShot(0, lambda: self.open_source(source, srt))
+        elif srt:
+            beside = media_beside(srt)
+            if beside:
+                QtCore.QTimer.singleShot(0, lambda: self.open_source(beside, srt))
+            else:
+                self.h_srt.setText(srt)
+                self.h_error.setText(_("This is a subtitle file: give the video or the recording it goes with as well."))
         elif not self.cfg.get("welcomed"):
             QtCore.QTimer.singleShot(0, self.show_setup)
 
     # ---- building ----
     def _btn(self, text, fn=None, kind=None, tip=None):
         b = QtWidgets.QPushButton(text)
+        f = QtGui.QFont(SANS_FAMILY, 11)
+        f.setWeight(QtGui.QFont.DemiBold)
+        b.setFont(f)
         b.setAutoDefault(False)
         b.setCursor(QtCore.Qt.PointingHandCursor)
         if kind:
@@ -7535,12 +8045,12 @@ class Main(QtWidgets.QMainWindow):
         return b
 
     def _menu_action(self, menu, text, fn, keys=None):
-        """An entry of a menu; with `keys` its shortcut works everywhere in the window (the
-        action is the window's too), and the menu shows it."""
+        """An entry of a menu; with `keys` its shortcut works in the main window (without
+        stealing keys from modal dialogs), and the menu shows it."""
         act = menu.addAction(text, fn)
         if keys:
             act.setShortcut(QtGui.QKeySequence(keys))
-            act.setShortcutContext(QtCore.Qt.ApplicationShortcut)
+            act.setShortcutContext(QtCore.Qt.WindowShortcut)
             self.addAction(act)
         return act
 
@@ -7551,13 +8061,14 @@ class Main(QtWidgets.QMainWindow):
         h = QtWidgets.QHBoxLayout(box)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
+        bold = QtGui.QFont(SANS_FAMILY, 11)
+        bold.setWeight(QtGui.QFont.DemiBold)
+        fm = QtGui.QFontMetrics(bold)
         for k, b in enumerate(buttons):
             b.setCheckable(True)
             b.setObjectName("segbtn")
             b.setProperty("side", "first" if k == 0 else ("last" if k == len(buttons) - 1 else "mid"))
-            bold = QtGui.QFont(b.font())   # the style sheet's weight, which the size hint does not count
-            bold.setWeight(QtGui.QFont.DemiBold)
-            b.setMinimumWidth(QtGui.QFontMetrics(bold).horizontalAdvance(b.text()) + 34)
+            b.setMinimumWidth(fm.horizontalAdvance(b.text()) + 38)
             h.addWidget(b)
         return box
 
@@ -7579,27 +8090,44 @@ class Main(QtWidgets.QMainWindow):
 
         def sc(keys, fn):
             s = QtWidgets.QShortcut(QtGui.QKeySequence(keys), self)
-            s.setContext(QtCore.Qt.ApplicationShortcut)
+            s.setContext(QtCore.Qt.WindowShortcut)
             s.activated.connect(fn)
+
+        def shop_sc(keys, fn, page_only=False):
+            def run():
+                if self.views.currentWidget() is not self.shop:
+                    return
+                if page_only and self.subs_mode:
+                    return
+                if self.subs_mode and self.editor.table.state() == QtWidgets.QAbstractItemView.EditingState:
+                    return
+                fw = QtWidgets.QApplication.focusWidget()
+                if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit, QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox)):
+                    return
+                if isinstance(fw, QtWidgets.QTextEdit) and fw is not self.page:
+                    return
+                fn()
+            sc(keys, run)
+
         sc("Ctrl+O", self.ask_open)
         sc("Ctrl+L", self.ask_url)
-        sc("Ctrl+Z", self.undo)
-        sc("Ctrl+Y", self.redo)
-        sc("Ctrl+Shift+Z", self.redo)
-        sc("Ctrl+U", lambda: self.b_subs.click())
-        sc("Ctrl+=", lambda: self.resize_text(1))
-        sc("Ctrl++", lambda: self.resize_text(1))
-        sc("Ctrl+-", lambda: self.resize_text(-1))
-        sc("Space", self.toggle_play)
-        sc("Left", lambda: self.go(self.player.position() / 1000.0 - 5, None))
-        sc("Right", lambda: self.go(self.player.position() / 1000.0 + 5, None))
-        sc("S", lambda: self.choose_tool("highlight"))
-        sc("G", lambda: self.choose_tool("erase"))
-        sc("X", lambda: self.choose_tool("strike") if self.mode_value == "keep" else None)
+        shop_sc("Ctrl+Z", self.undo)
+        shop_sc("Ctrl+Y", self.redo)
+        shop_sc("Ctrl+Shift+Z", self.redo)
+        shop_sc("Ctrl+U", lambda: self.b_subs.click())
+        shop_sc("Ctrl+=", lambda: self.resize_text(1))
+        shop_sc("Ctrl++", lambda: self.resize_text(1))
+        shop_sc("Ctrl+-", lambda: self.resize_text(-1))
+        shop_sc("Space", self.toggle_play)
+        shop_sc("Left", lambda: self.go(self.player.position() / 1000.0 - 5, None), page_only=True)
+        shop_sc("Right", lambda: self.go(self.player.position() / 1000.0 + 5, None), page_only=True)
+        shop_sc("S", lambda: self.choose_tool("highlight"), page_only=True)
+        shop_sc("G", lambda: self.choose_tool("erase"), page_only=True)
+        shop_sc("X", lambda: self.choose_tool("strike") if self.mode_value == "keep" else None, page_only=True)
         sc("Ctrl+E", self.produce_or_stop)
-        sc("Ctrl+R", lambda: self.b_read.click())
-        sc("Ctrl+S", self.save_text)
-        sc("Ctrl+Shift+C", self.copy_text)
+        shop_sc("Ctrl+R", lambda: self.b_read.click())
+        shop_sc("Ctrl+S", self.save_text)
+        shop_sc("Ctrl+Shift+C", self.copy_text)
         self.position_timer = QtCore.QTimer(self)
         self.position_timer.timeout.connect(self.tick)
         self.position_timer.start(80)
@@ -7664,19 +8192,22 @@ class Main(QtWidgets.QMainWindow):
         lab = QtWidgets.QLabel(_("Spoken language"))
         lab.setObjectName("muted")
         row.addWidget(lab)
-        row.addWidget(self.h_lang)
+        row.addWidget(self.h_lang, 1)
         lab = QtWidgets.QLabel(_("model"))
         lab.setObjectName("muted")
         row.addWidget(lab)
         row.addWidget(self.h_model)
-        row.addStretch(1)
+        v.addLayout(row)
+        open_row = QtWidgets.QHBoxLayout()
+        open_row.setSpacing(8)
         self.h_open = self._btn(_("Open"), self.home_open, kind="strong")
-        row.addWidget(self.h_open)
+        open_row.addWidget(self.h_open)
+        open_row.addStretch(1)
         # the language the transcription will be made in, on the button that starts it
         self.h_lang.currentIndexChanged.connect(lambda _i: self.name_home_open())
         self.h_srt.textChanged.connect(lambda _t: self.name_home_open())
         self.name_home_open()
-        v.addLayout(row)
+        v.addLayout(open_row)
         self.h_sponsor = QtWidgets.QCheckBox(_("Ask SponsorBlock which passages of a YouTube video are ads"))
         self.h_sponsor.setChecked(bool(self.cfg.get("sponsorblock", True)))
         self.h_sponsor.toggled.connect(self.set_sponsorblock)
@@ -7688,6 +8219,7 @@ class Main(QtWidgets.QMainWindow):
         v.addWidget(hint)
         self.h_error = QtWidgets.QLabel("")
         self.h_error.setObjectName("danger")
+        self.h_error.setTextFormat(QtCore.Qt.PlainText)
         self.h_error.setWordWrap(True)
         v.addWidget(self.h_error)
         # a download in progress
@@ -7703,6 +8235,7 @@ class Main(QtWidgets.QMainWindow):
         fr = QtWidgets.QHBoxLayout()
         self.h_msg = QtWidgets.QLabel("")
         self.h_msg.setObjectName("muted")
+        self.h_msg.setTextFormat(QtCore.Qt.PlainText)
         self.h_msg.setWordWrap(True)
         fr.addWidget(self.h_msg, 1)
         fr.addWidget(self._btn(_("Stop"), self.produce_or_stop, kind="danger"))
@@ -7759,7 +8292,9 @@ class Main(QtWidgets.QMainWindow):
         # -- the steps, on the left
         side = QtWidgets.QFrame()
         side.setObjectName("setupside")
-        side.setFixedWidth(250)
+        fm_side = QtGui.QFontMetrics(QtGui.QFont(SANS_FAMILY, 11))
+        side_w = max(255, min(320, max([fm_side.horizontalAdvance(t) for t in titles.values()] + [fm_side.horizontalAdvance(_("Close the getting started"))]) + 84))
+        side.setFixedWidth(side_w)
         side.setStyleSheet(f"QFrame#setupside {{ background: {C_PANEL}; border-right: 1px solid {C_BORDER}; }}")
         sv = QtWidgets.QVBoxLayout(side)
         sv.setContentsMargins(18, 26, 18, 18)
@@ -7933,7 +8468,7 @@ class Main(QtWidgets.QMainWindow):
         bv.addLayout(head_row)
         detail = QtWidgets.QLabel("")
         detail.setWordWrap(True)
-        detail.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        detail.setStyleSheet("padding-bottom: 4px;")
         bv.addWidget(detail)
         choice = QtWidgets.QWidget()
         choice.setObjectName("plain")
@@ -8166,8 +8701,12 @@ class Main(QtWidgets.QMainWindow):
         self._setup_log_line(text)
 
     def show_setup(self):
-        if self.thread:
+        if self.thread and not self.probing_setup:
             return
+        if self.views.currentWidget() is not self.setup:
+            self.setup_return = self.shop if (self.views.currentWidget() is self.shop and self.project is not None) else self.home
+        self.stop_preview()
+        self.player.pause()
         self.views.setCurrentWidget(self.setup)
         self.setup_jump = True
         self.refresh_setup()
@@ -8190,9 +8729,25 @@ class Main(QtWidgets.QMainWindow):
     def leave_setup(self):
         if self.setup_active is not None:
             return
+        if self.probing_setup and self.thread is not None:
+            self.probing_setup = False
+            self._setup_stop()
+            self.b_setup_refresh.setEnabled(True)
+            if self.worker:
+                for sig in (self.worker.done, self.worker.failed, self.worker.progress):
+                    try:
+                        sig.disconnect()
+                    except TypeError:
+                        pass
+            self.thread.quit()
+            if not self.thread.wait(1000):
+                self._stale_probe = (self.thread, self.worker)
+                self.thread.setParent(None)
+            self.thread, self.worker = None, None
         self.cfg["welcomed"] = VERSION
         save_config(self.cfg)
-        self.views.setCurrentWidget(self.home)
+        target = self.setup_return if (self.setup_return is self.shop and self.project is not None) else self.home
+        self.views.setCurrentWidget(target)
 
     def refresh_setup(self):
         if self.thread or self.setup_active is not None:
@@ -8203,8 +8758,10 @@ class Main(QtWidgets.QMainWindow):
         self.b_setup_refresh.setEnabled(False)
         titles = self._setup_titles()
         self._setup_start(self.SETUP_STEPS[self.setup_index], "check", _("Checking: %1", titles["edit"]))
+        self.probing_setup = True
 
         def done(p):
+            self.probing_setup = False
             self._setup_stop()
             self.setup_probe = p
             self.b_setup_refresh.setEnabled(True)
@@ -8217,6 +8774,7 @@ class Main(QtWidgets.QMainWindow):
                 self.setup_go(self.setup_index)
 
         def failed(msg):  # no step left on « Checking… »: each says the check failed, and why
+            self.probing_setup = False
             self._setup_stop()
             self.b_setup_refresh.setEnabled(True)
             for r in self.setup_rows.values():
@@ -8232,6 +8790,7 @@ class Main(QtWidgets.QMainWindow):
         row = self.setup_rows[key]
         self.setup_active = row
         task = {"cancelled": False, "proc": None}
+        self.task = task
         for r in self.setup_rows.values():
             for b in r.widgets:
                 b.setEnabled(False)
@@ -8247,12 +8806,7 @@ class Main(QtWidgets.QMainWindow):
 
         def stop():
             task["cancelled"] = True
-            proc = task.get("proc")
-            if proc:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            _kill_proc(task.get("proc"))
         row.set_buttons([(_("Stop"), stop, False)])
         row.set("busy", _("Working: the progress is below."))
         self._setup_start(key, "job", _("Starting…"))
@@ -8261,6 +8815,7 @@ class Main(QtWidgets.QMainWindow):
             return fn(task, lambda text: w.progress.emit(-1.0, text))
 
         def done(result):
+            self.task = None
             self.setup_active = None
             unlock()
             self.b_setup_quit.setEnabled(True)
@@ -8270,6 +8825,7 @@ class Main(QtWidgets.QMainWindow):
             self.refresh_setup()
 
         def failed(msg):
+            self.task = None
             self.setup_active = None
             unlock()
             self.b_setup_quit.setEnabled(True)
@@ -8508,54 +9064,41 @@ class Main(QtWidgets.QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # the bar
+        # the bar (two rows so the file name and all six-language buttons always fit cleanly)
         bar = QtWidgets.QWidget()
         bar.setObjectName("bar")
-        h = QtWidgets.QHBoxLayout(bar)
-        h.setContentsMargins(16, 10, 16, 10)
-        h.setSpacing(10)
+        bar_v = QtWidgets.QVBoxLayout(bar)
+        bar_v.setContentsMargins(16, 8, 16, 8)
+        bar_v.setSpacing(6)
+        top_h = QtWidgets.QHBoxLayout()
+        top_h.setSpacing(10)
         tbox = QtWidgets.QVBoxLayout()
         tbox.setSpacing(0)
         self.a_name = QtWidgets.QLabel("")
         self.a_name.setObjectName("name")
+        self.a_name.setTextFormat(QtCore.Qt.PlainText)
         self.a_name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.a_detail = QtWidgets.QLabel("")
         self.a_detail.setObjectName("muted")
+        self.a_detail.setTextFormat(QtCore.Qt.PlainText)
         tbox.addWidget(self.a_name)
         tbox.addWidget(self.a_detail)
-        h.addLayout(tbox, 1)
+        top_h.addLayout(tbox, 1)
         # the original and the translated texts: one button each, when there is a translation
         self.lang_box = QtWidgets.QWidget()
         lb = QtWidgets.QHBoxLayout(self.lang_box)
         lb.setContentsMargins(0, 0, 0, 0)
         lb.setSpacing(0)
         self.lang_box.hide()
-        h.addWidget(self.lang_box)
-        lab = QtWidgets.QLabel(_("I highlight"))
-        lab.setObjectName("muted")
-        h.addWidget(lab)
-        self.b_keep = self._btn(_("what I keep"), lambda: self.set_mode("keep"), tip=_("I highlight what I keep"))
-        self.b_cut = self._btn(_("what I cut"), lambda: self.set_mode("cut"), kind="cut", tip=_("I highlight what I cut"))
-        self.b_keep.setChecked(True)
-        h.addWidget(self._segment([self.b_keep, self.b_cut]))
-        self.b_highlight = self._btn(_("Highlighter"), lambda: self.choose_tool("highlight"), tip="S")
-        self.b_strike = self._btn(_("Strike out"), lambda: self.choose_tool("strike"), kind="cut",
-                                  tip=_("Strikes out a word or a passage inside what you keep") + " (X)")
-        self.b_erase = self._btn(_("Eraser"), lambda: self.choose_tool("erase"), kind="erase", tip="G")
-        self.b_highlight.setChecked(True)
-        h.addWidget(self._segment([self.b_highlight, self.b_strike, self.b_erase]))
-        self.b_undo = self._btn(_("Undo"), self.undo, tip="Ctrl+Z")
-        self.b_redo = self._btn(_("Redo"), self.redo, tip="Ctrl+Y")
-        h.addWidget(self.b_undo)
-        h.addWidget(self.b_redo)
+        top_h.addWidget(self.lang_box)
         self.b_read = self._btn(_("Read"), None, tip="Ctrl+R")
         self.b_read.setCheckable(True)
         self.b_read.clicked.connect(lambda c: self.set_reading(c))
-        h.addWidget(self.b_read)
+        top_h.addWidget(self.b_read)
         self.b_subs = self._btn(_("Subtitles"), None, tip="Ctrl+U")
         self.b_subs.setCheckable(True)
         self.b_subs.clicked.connect(lambda c: self.set_subtitles(c))
-        h.addWidget(self.b_subs)
+        top_h.addWidget(self.b_subs)
         self.b_text = QtWidgets.QToolButton()
         self.b_text.setText(_("Text") + " ▾")
         self.b_text.setPopupMode(QtWidgets.QToolButton.InstantPopup)
@@ -8570,7 +9113,7 @@ class Main(QtWidgets.QMainWindow):
         menu.addAction(_("Open subtitles…"), self.ask_srt)
         menu.addAction(_("Transcribe again…"), self.ask_transcribe)
         self.b_text.setMenu(menu)
-        h.addWidget(self.b_text)
+        top_h.addWidget(self.b_text)
         self.b_project = QtWidgets.QToolButton()
         self.b_project.setText(_("Project") + " ▾")
         self.b_project.setPopupMode(QtWidgets.QToolButton.InstantPopup)
@@ -8582,8 +9125,31 @@ class Main(QtWidgets.QMainWindow):
         pm.addSeparator()
         self._menu_action(pm, _("Getting started…"), self.show_setup)
         self.b_project.setMenu(pm)
-        h.addWidget(self.b_project)
-        h.addWidget(self._btn(_("Another file"), self.show_home))
+        top_h.addWidget(self.b_project)
+        top_h.addWidget(self._btn(_("Another file"), self.show_home))
+        bar_v.addLayout(top_h)
+
+        tools_h = QtWidgets.QHBoxLayout()
+        tools_h.setSpacing(10)
+        lab = QtWidgets.QLabel(_("I highlight"))
+        lab.setObjectName("muted")
+        tools_h.addWidget(lab)
+        self.b_keep = self._btn(_("what I keep"), lambda: self.set_mode("keep"), tip=_("I highlight what I keep"))
+        self.b_cut = self._btn(_("what I cut"), lambda: self.set_mode("cut"), kind="cut", tip=_("I highlight what I cut"))
+        self.b_keep.setChecked(True)
+        tools_h.addWidget(self._segment([self.b_keep, self.b_cut]))
+        self.b_highlight = self._btn(_("Highlighter"), lambda: self.choose_tool("highlight"), tip="S")
+        self.b_strike = self._btn(_("Strike out"), lambda: self.choose_tool("strike"), kind="cut",
+                                  tip=_("Strikes out a word or a passage inside what you keep") + " (X)")
+        self.b_erase = self._btn(_("Eraser"), lambda: self.choose_tool("erase"), kind="erase", tip="G")
+        self.b_highlight.setChecked(True)
+        tools_h.addWidget(self._segment([self.b_highlight, self.b_strike, self.b_erase]))
+        self.b_undo = self._btn(_("Undo"), self.undo, tip="Ctrl+Z")
+        self.b_redo = self._btn(_("Redo"), self.redo, tip="Ctrl+Y")
+        tools_h.addWidget(self.b_undo)
+        tools_h.addWidget(self.b_redo)
+        tools_h.addStretch(1)
+        bar_v.addLayout(tools_h)
         outer.addWidget(bar)
 
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -8606,6 +9172,7 @@ class Main(QtWidgets.QMainWindow):
         sl.addWidget(self.video)
         self.overlay = QtWidgets.QLabel(self.screen)
         self.overlay.setObjectName("overlay")
+        self.overlay.setTextFormat(QtCore.Qt.PlainText)
         self.overlay.setAlignment(QtCore.Qt.AlignCenter)
         self.overlay.setWordWrap(True)
         self.overlay.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
@@ -8766,6 +9333,7 @@ class Main(QtWidgets.QMainWindow):
         fr = QtWidgets.QHBoxLayout()
         self.f_text = QtWidgets.QLabel("")
         self.f_text.setObjectName("muted")
+        self.f_text.setTextFormat(QtCore.Qt.PlainText)
         self.f_text.setWordWrap(True)
         fr.addWidget(self.f_text, 1)
         fr.addWidget(self._btn(_("Stop"), self.produce_or_stop, kind="danger"))
@@ -8806,11 +9374,13 @@ class Main(QtWidgets.QMainWindow):
         pv.addWidget(self.finished)
         self.fail = QtWidgets.QLabel("")
         self.fail.setObjectName("danger")
+        self.fail.setTextFormat(QtCore.Qt.PlainText)
         self.fail.setWordWrap(True)
         self.fail.hide()
         pv.addWidget(self.fail)
         self.status = QtWidgets.QLabel("")
         self.status.setObjectName("muted")
+        self.status.setTextFormat(QtCore.Qt.PlainText)
         self.status.setWordWrap(True)
         self.status.hide()
         pv.addWidget(self.status)
@@ -8849,6 +9419,7 @@ class Main(QtWidgets.QMainWindow):
         pl.addStretch(16)
         self.p_msg = QtWidgets.QLabel("")
         self.p_msg.setObjectName("patience")
+        self.p_msg.setTextFormat(QtCore.Qt.PlainText)
         self.p_msg.setAlignment(QtCore.Qt.AlignCenter)
         self.p_msg.setWordWrap(True)
         pl.addWidget(self.p_msg)
@@ -8860,27 +9431,46 @@ class Main(QtWidgets.QMainWindow):
         pl.addWidget(self.p_gauge, 0, QtCore.Qt.AlignHCenter)
         self.p_detail = QtWidgets.QLabel("")
         self.p_detail.setObjectName("patienceDetail")
+        self.p_detail.setTextFormat(QtCore.Qt.PlainText)
         self.p_detail.setAlignment(QtCore.Qt.AlignCenter)
         self.p_detail.setWordWrap(True)
         pl.addWidget(self.p_detail)
         self.p_retry = QtWidgets.QWidget()
-        rr = QtWidgets.QHBoxLayout(self.p_retry)
-        rr.setContentsMargins(0, 18, 0, 0)
-        rr.setSpacing(8)
-        rr.addStretch(1)
+        rv_retry = QtWidgets.QVBoxLayout(self.p_retry)
+        rv_retry.setContentsMargins(0, 18, 0, 0)
+        rv_retry.setSpacing(10)
+        rr1 = QtWidgets.QHBoxLayout()
+        rr1.setSpacing(8)
+        rr1.addStretch(1)
         self.p_lang = QtWidgets.QComboBox()
         for code, name in LANGUAGES:
             self.p_lang.addItem(_("recognised automatically") if not code else name, code)
         self.p_model = QtWidgets.QComboBox()
         self.p_model.addItems(MODELS)
-        rr.addWidget(self.p_lang)
-        rr.addWidget(self.p_model)
+        lab_pl = QtWidgets.QLabel(_("Spoken language"))
+        lab_pl.setStyleSheet(f"color: {INK2};")
+        rr1.addWidget(lab_pl)
+        rr1.addWidget(self.p_lang)
+        lab_pm = QtWidgets.QLabel(_("model"))
+        lab_pm.setStyleSheet(f"color: {INK2};")
+        rr1.addWidget(lab_pm)
+        rr1.addWidget(self.p_model)
+        rr1.addStretch(1)
+        rv_retry.addLayout(rr1)
+        rr2 = QtWidgets.QHBoxLayout()
+        rr2.setSpacing(8)
+        rr2.addStretch(1)
         again = self._btn(_("Start the transcription again · language: %1", spoken_name("")), self.retry_transcription, kind="paper")
         self.p_lang.currentIndexChanged.connect(
             lambda _i: again.setText(_("Start the transcription again · language: %1", spoken_name(self.p_lang.currentData()))))
-        rr.addWidget(again)
-        rr.addWidget(self._btn(_("Open subtitles…"), self.ask_srt, kind="paper"))
-        rr.addStretch(1)
+        rr2.addWidget(again)
+        rr2.addStretch(1)
+        rv_retry.addLayout(rr2)
+        rr3 = QtWidgets.QHBoxLayout()
+        rr3.addStretch(1)
+        rr3.addWidget(self._btn(_("Open subtitles…"), self.ask_srt, kind="paper"))
+        rr3.addStretch(1)
+        rv_retry.addLayout(rr3)
         self.p_retry.hide()
         pl.addWidget(self.p_retry)
         self.p_cancel = QtWidgets.QWidget()
@@ -9153,8 +9743,12 @@ class Main(QtWidgets.QMainWindow):
         out, _f = QtWidgets.QFileDialog.getSaveFileName(self, _("Save the text"), str(src.with_suffix(".txt")), _("Text (*.txt)"))
         if not out:
             return
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(self.page.plain_text())
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(self.page.plain_text())
+        except OSError as ex:
+            self.say(str(ex))
+            return
         self.say(_("Text saved: %1", out))
 
     def copy_text(self):
@@ -9171,11 +9765,12 @@ class Main(QtWidgets.QMainWindow):
 
     def enable(self, loaded):
         for w in (self.format, self.b_preview, self.b_clear, self.b_silences, self.b_read, self.b_subs, self.b_text, self.b_undo, self.b_redo,
-                  self.b_project, self.subs, self.srt_files, self.lang_box, self.sound):
+                  self.b_project, self.subs, self.srt_files, self.lang_box):
             w.setEnabled(loaded)
+        self.sound.setEnabled(loaded and bool(self.project and self.project.get("audio")))
         self.caption_style.setEnabled(loaded and (self.subs.currentData() or "none") != "none")
         self.refresh_frame_option()
-        for w in (self.b_highlight, self.b_erase, self.b_keep, self.b_cut):
+        for w in (self.b_highlight, self.b_erase, self.b_strike, self.b_keep, self.b_cut):
             w.setEnabled(loaded and not self.subs_mode)
         self.b_produce.setEnabled(loaded and bool(self.cuts) and self.thread is None)
 
@@ -9380,6 +9975,7 @@ class Main(QtWidgets.QMainWindow):
         self.detail = (_("Video") if info["type"] == "video" else _("Recording")) + " · " + plain(info["duration"])
         self.show_project_name()
         self.tokens, self.cuts, self.texts, self.view, self.cues = [], [], {}, "src", {}
+        self.selection_origin = None
         self.subs_mode = False
         self.b_subs.setChecked(False)
         self.page_stack.setCurrentWidget(self.page_box)
@@ -9390,8 +9986,13 @@ class Main(QtWidgets.QMainWindow):
         if info["type"] == "video":
             self.format.addItem(_("A video (MP4)"), "mp4")
         self.screen.setVisible(info["type"] == "video")
-        for fmt in ("mp3", "m4a", "wav"):
-            self.format.addItem(_("The sound alone (%1)", fmt.upper()), fmt)
+        if info.get("audio") is not None:
+            for fmt in ("mp3", "m4a", "wav"):
+                self.format.addItem(_("The sound alone (%1)", fmt.upper()), fmt)
+        else:
+            self.sound.blockSignals(True)
+            self.sound.setCurrentIndex(0)
+            self.sound.blockSignals(False)
         if project and (project.get("output") or {}).get("format"):
             k = self.format.findData(project["output"]["format"])
             if k >= 0:
@@ -9423,16 +10024,29 @@ class Main(QtWidgets.QMainWindow):
             self.start_transcription()
 
     def use_listening_copy(self, source, copy):
-        """The AAC copy of an MP3 takes its place in the player, at the same moment."""
+        """The AAC copy of an MP3 takes its place in the player, at the same moment and speed."""
         if not self.project or self.project.get("source") != source or copy == source:
             return
         pos = self.player.position()
+        rate = self.player.playbackRate()
         playing = self.player.state() == QMediaPlayer.PlayingState
+
+        def restore(status):
+            if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+                try:
+                    self.player.mediaStatusChanged.disconnect(restore)
+                except TypeError:
+                    pass
+                if rate and rate != 1.0:
+                    self.player.setPlaybackRate(rate)
+                if pos:
+                    self.player.setPosition(pos)
+                if playing:
+                    self.player.play()
+        self.player.mediaStatusChanged.connect(restore)
         self.player.setMedia(QMediaContent(QtCore.QUrl.fromLocalFile(copy)))
-        if pos:
-            self.player.setPosition(pos)
-        if playing:
-            self.player.play()
+        if self.player.mediaStatus() in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            restore(self.player.mediaStatus())
 
     def say(self, text):
         if self.views.currentWidget() is self.home:
@@ -9556,9 +10170,11 @@ class Main(QtWidgets.QMainWindow):
         duration = self.project["duration"]
         src = self.project["source"]
 
+        has_audio = bool(self.project.get("audio"))
+
         def work(w):
             w.progress.emit(0.1, _("Extracting the sound…"))
-            extract_audio(src, wav)
+            extract_audio(src, wav, duration=duration, has_audio=has_audio)
             w.progress.emit(0.6, _("Looking for the words in the sound…"))
             return tokens_from_srt(cues, wav, duration)
 
@@ -9627,11 +10243,13 @@ class Main(QtWidgets.QMainWindow):
             self.selection_by_times(sel)
             write_json(d / "selection.json", sel)
 
+        has_audio = bool(self.project.get("audio"))
+
         def work(w):
             if not whisper_available():
                 install_whisper(lambda t: w.progress.emit(0.01, t), lambda: w.cancelled)
             w.progress.emit(0.02, _("Extracting the sound…"))
-            extract_audio(src, wav)
+            extract_audio(src, wav, duration=duration, has_audio=has_audio)
             free_gpu({}, wait=False)
             w.progress.emit(0.05, _("Loading the model %1 (downloaded once)…", model_size))
             try:
@@ -9695,6 +10313,7 @@ class Main(QtWidgets.QMainWindow):
                                   "file": bool(c.get("file"))}
         sel = read_json(d / "selection.json", {}) or {}
         view = sel.get("view", "src")
+        self.selection_origin = None
         self.show_project_name()
         # the next file is listened to for its language again, whatever was chosen for this one
         self.h_lang.setCurrentIndex(0)
@@ -9710,28 +10329,55 @@ class Main(QtWidgets.QMainWindow):
 
     def show_view(self, key, first=False):
         """The page shows the original text or a translation. The highlighting is kept in
-        seconds and finds its words in the other text (the rule of monter.py)."""
+        seconds and finds its words in the other text (the rule of monter.py), while returning to
+        the view where the marks were made restores them word for word without round-trip drift."""
         if key not in self.texts or self.thread:
             return
+        if hasattr(self, "editor"):
+            self.editor.commit_active()
         d = Path(self.project["dir"])
         sel = read_json(d / "selection.json", {}) or {}
-        if not first and self.tokens:
-            self.selection_by_times(sel)
         text = self.texts[key]
         tokens = text["tokens"]
-        if sel.get("times") and "ranges" not in sel:
-            sel["ranges"] = ranges_from_times(tokens, sel.pop("times"))
+        if not first and self.tokens:
+            if self.selection_origin and self.selection_origin[0] == key:
+                sel["ranges"] = [list(r) for r in self.selection_origin[1]]
+                sel["struck"] = [list(r) for r in self.selection_origin[2]]
+                sel.pop("times", None)
+                sel.pop("struck_times", None)
+            elif self.selection_origin and self.selection_origin[0] in self.texts:
+                orig_toks = self.texts[self.selection_origin[0]]["tokens"]
+                on = len(orig_toks)
+                t_ranges = [[orig_toks[i][1], orig_toks[j][2]] for i, j in clean_ranges(self.selection_origin[1], on)]
+                t_struck = [[orig_toks[i][1], orig_toks[j][2]] for i, j in clean_ranges(self.selection_origin[2], on)]
+                sel["ranges"] = ranges_from_times(tokens, t_ranges)
+                sel["struck"] = ranges_from_times(tokens, t_struck)
+                sel.pop("times", None)
+                sel.pop("struck_times", None)
+            else:
+                self.selection_by_times(sel)
+        if "times" in sel and "ranges" not in sel:
+            sel["ranges"] = ranges_from_times(tokens, sel.pop("times") or [])
             sel["struck"] = ranges_from_times(tokens, sel.pop("struck_times", None) or [])
+        else:
+            sel.pop("times", None)
+            sel.pop("struck_times", None)
+        if first:
+            self.selection_origin = (key, [list(r) for r in (sel.get("ranges") or [])], [list(r) for r in (sel.get("struck") or [])])
         sel["view"] = key
         write_json(d / "selection.json", sel)
         self.view = key
         self.tokens, self.origin, self.estimated = tokens, text["origin"], text["estimated"]
-        self.set_mode(sel.get("mode", "keep"), quiet=True)
-        self.page.set_tokens(tokens, sel.get("ranges", []), text["origin"], sel.get("struck") or [])
-        self.rebuild_language_switch()
-        self.rebuild_subtitle_options()
-        self.enable(True)
-        self.on_selection()
+        self._loading_view = True
+        try:
+            self.set_mode(sel.get("mode", "keep"), quiet=True)
+            self.page.set_tokens(tokens, sel.get("ranges", []), text["origin"], sel.get("struck") or [])
+            self.rebuild_language_switch()
+            self.rebuild_subtitle_options()
+            self.enable(True)
+            self.on_selection()
+        finally:
+            self._loading_view = False
         if self.subs_mode:
             self.show_editor()
         else:
@@ -9767,7 +10413,8 @@ class Main(QtWidgets.QMainWindow):
         if not self.project:
             return
         video = self.project["type"] == "video"
-        wanted = self.subs.currentData() or self.cfg.get("burn", "none")
+        wanted = self._project_burn or self.subs.currentData() or self.cfg.get("burn", "none")
+        self._project_burn = None
         self.subs.blockSignals(True)
         self.subs.clear()
         self.subs.addItem(_("None"), "none")
@@ -9881,25 +10528,40 @@ class Main(QtWidgets.QMainWindow):
             here.setEnabled(False)
             status.setText(_("Downloading the traduction toolkit…"))
             box, task = {}, {"cancelled": False}
+            cancel_conn = dlg.finished.connect(lambda _r: task.update(cancelled=True))
 
             def run():
                 try:
                     box["where"] = install_toolkit(lambda t: None, task)
+                except Cancelled:
+                    box["cancelled"] = True
                 except Exception as ex:        # noqa: BLE001
                     box["error"] = str(ex)[:300]
-            th = threading.Thread(target=run, daemon=True)
-            th.start()
-            while th.is_alive():
-                QtWidgets.QApplication.processEvents()
-                time.sleep(0.05)
-            if "where" in box:
-                folder.setText(box["where"])
-                self.cfg["toolkit_dir"] = box["where"]
-                save_config(self.cfg)
-                status.setText(_("Installed in %1. Its libraries will be installed by the app when a feature needs them.", box["where"]))
-            else:
-                status.setText(_("The download failed: %1", box.get("error", "")))
-                here.setEnabled(True)
+                finally:
+                    box["done"] = True
+            threading.Thread(target=run, daemon=True).start()
+            poll = QtCore.QTimer(dlg)
+
+            def check():
+                if not box.get("done"):
+                    return
+                poll.stop()
+                try:
+                    dlg.finished.disconnect(cancel_conn)
+                except TypeError:
+                    pass
+                if task.get("cancelled") or box.get("cancelled"):
+                    return
+                if "where" in box:
+                    folder.setText(box["where"])
+                    self.cfg["toolkit_dir"] = box["where"]
+                    save_config(self.cfg)
+                    status.setText(_("Installed in %1. Its libraries will be installed by the app when a feature needs them.", box["where"]))
+                else:
+                    status.setText(_("The download failed: %1", box.get("error", "")))
+                    here.setEnabled(True)
+            poll.timeout.connect(check)
+            poll.start(50)
         here.clicked.connect(install)
         row2 = QtWidgets.QHBoxLayout()
         row2.addWidget(here)
@@ -10091,7 +10753,7 @@ class Main(QtWidgets.QMainWindow):
             if not any(t[0] for t in tokens):
                 raise RuntimeError(_("The translation came back empty."))
             return {"language": tgt, "source_language": src, "segments": result["segments"], "analysis": result.get("analysis"),
-                    "tokens": tokens, "llm": llm if llm == "claude" else "ollama " + model, "date": time.strftime("%Y-%m-%d %H:%M")}
+                    "tokens": tokens, "llm": llm if llm in ("claude", "claude_code") else "ollama " + model, "date": time.strftime("%Y-%m-%d %H:%M")}
 
         def done(tr):
             self.task = None
@@ -10126,6 +10788,7 @@ class Main(QtWidgets.QMainWindow):
     def save_srt(self):
         if not self.tokens or not self.project or self.thread:
             return
+        self.editor.commit_active()
         src = Path(self.project["source"])
         code = self.view_code()
         out, _f = QtWidgets.QFileDialog.getSaveFileName(self, _("Save the subtitles"), str(src.with_name(f"{src.stem}.{code or 'src'}.srt")), _("Subtitles (*.srt)"))
@@ -10134,6 +10797,7 @@ class Main(QtWidgets.QMainWindow):
         tokens, tk, d = list(self.tokens), toolkit_dir(self.cfg), Path(self.project["dir"])
         stored = self.cues.get(self.view)
         task = {"cancelled": False, "proc": None}
+        self.task = task
 
         def work(w):
             cues = sorted(stored["cues"]) if stored else make_cues(tokens, code, tk, task, d)
@@ -10141,10 +10805,15 @@ class Main(QtWidgets.QMainWindow):
                 f.write(srt_text(cues))
             return out
 
+        def done(p):
+            self.task = None
+            self.say(_("Subtitles saved: %1", p))
+
         def failed(msg):
+            self.task = None
             self.say(msg or _("Cancelled."))
         self.say(_("Making the subtitles…"))
-        self.run_in_background(work, lambda p: self.say(_("Subtitles saved: %1", p)), failed)
+        self.run_in_background(work, done, failed)
 
     # ---- project files: the same video, one file per edit ----
     def install_project(self, d, project):
@@ -10166,19 +10835,26 @@ class Main(QtWidgets.QMainWindow):
         sel.pop("times", None)
         write_json(d / "selection.json", sel)
         if sel.get("between") in ("straight", "fade"):
-            self.set_between(sel["between"])
+            self.between = sel["between"]
+            self.b_straight.setChecked(self.between == "straight")
+            self.b_black.setChecked(self.between == "fade")
         out = project.get("output") or {}
         if "burn" in out:
-            self.cfg["burn"] = out["burn"]
+            self._project_burn = out["burn"]
         if "srt_files" in out:
+            self.srt_files.blockSignals(True)
             self.srt_files.setChecked(bool(out["srt_files"]))
+            self.srt_files.blockSignals(False)
         for key, combo in (("frame", self.frame), ("sound", self.sound), ("caption_style", self.caption_style)):
             if out.get(key) and combo.findData(out[key]) >= 0:
+                combo.blockSignals(True)
                 combo.setCurrentIndex(combo.findData(out[key]))
+                combo.blockSignals(False)
 
     def save_project(self, ask=False):
         if not self.project or not self.tokens or self.thread:
             return
+        self.editor.commit_active()
         path = self.project_file
         if ask or not path:
             src = Path(self.project["source"])
@@ -10202,7 +10878,11 @@ class Main(QtWidgets.QMainWindow):
                 "output": {"format": self.format.currentData(), "burn": self.subs.currentData() or "none", "srt_files": self.srt_files.isChecked(),
                            "frame": self.frame.currentData() or "as_is", "sound": self.sound.currentData() or "as_is",
                            "caption_style": self.caption_style.currentData() or "subtitles"}}
-        write_json(path, data)
+        try:
+            write_json(path, data)
+        except OSError as ex:
+            self.say(str(ex))
+            return
         self.project_file = path
         self.show_project_name()
         self.say(_("Project saved: %1", path))
@@ -10406,6 +11086,8 @@ class Main(QtWidgets.QMainWindow):
     def set_subtitles(self, on):
         """Subtitles: the cues of the text on the page take its place, to be read, timed and
         corrected; the picture shows the one being played. The highlighting stays."""
+        if not on and self.subs_mode:
+            self.editor.commit_active()
         on = bool(on) and bool(self.tokens) and self.thread is None
         if on and self.reading:
             self.set_reading(False)
@@ -10707,7 +11389,7 @@ class Main(QtWidgets.QMainWindow):
         self.b_strike.setVisible(mode == "keep")
         if mode == "cut" and self.page.tool == "strike":
             self.choose_tool("highlight")
-        self.page.set_mode(mode)
+        self.page.set_mode(mode, push_undo=not quiet)
         if not quiet:
             self.on_selection()
 
@@ -10720,6 +11402,8 @@ class Main(QtWidgets.QMainWindow):
         ranges = self.page.ranges()
         mode = self.mode_value
         struck = self.page.struck_ranges() if mode == "keep" else []
+        if not self._loading_view:
+            self.selection_origin = (self.view, [list(r) for r in ranges], [list(r) for r in struck])
         write_json(d / "selection.json", {"ranges": ranges, "struck": struck, "mode": mode, "view": self.view, "between": self.between})
         if mode == "cut" and not clean_ranges(ranges, len(self.tokens)):
             self.cuts = []
@@ -10890,15 +11574,11 @@ class Main(QtWidgets.QMainWindow):
             self.task["cancelled"] = True
             if self.worker:
                 self.worker.cancelled = True
-            proc = self.task.get("proc")
-            if proc:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            _kill_proc(self.task.get("proc"))
             return
         if not self.cuts or self.thread or not self.project:
             return
+        self.editor.commit_active()
         fmt = self.format.currentData() or "mp4"
         src = Path(self.project["source"])
         out = src.with_name(f"{src.stem}_edit.{fmt}")
@@ -10937,7 +11617,7 @@ class Main(QtWidgets.QMainWindow):
         stored = {k: sorted(self.cues[k]["cues"]) for k in keys if k in self.cues}
         square = fmt == "mp4" and project["type"] == "video" and self.frame.currentData() == "square"
         finish = None
-        if self.sound.currentData() == "finish":
+        if self.sound.currentData() == "finish" and project.get("audio") is not None:
             where = self.toolkit_for_sound()
             if not where:
                 return
@@ -11006,9 +11686,11 @@ class Main(QtWidgets.QMainWindow):
                 if fmt == "mp4":
                     produce_video(task, project["source"], cuts, fade, image_fade, out,
                                   burn=(paths[burn], burn_style) if burn in paths else None,
-                                  tracks=[(codes[k], paths[k]) for k in keys if srt_files], square=square, finish=finish)
+                                  tracks=[(codes[k], paths[k]) for k in keys if srt_files], square=square, finish=finish,
+                                  has_audio=bool(project.get("audio")),
+                                  audio_channels=(project.get("audio") or {}).get("channels", 2))
                 else:
-                    produce_audio(task, project["source"], cuts, project["audio"], fmt, out, finish=finish)
+                    produce_audio(task, project["source"], cuts, project.get("audio"), fmt, out, finish=finish)
             finally:
                 stop.set()
             write_logs(out, project, tokens, cuts, mode, fade, image_fade, fmt, square=square, sound=task.get("sound"), subtitles=sub_line,
@@ -11050,14 +11732,20 @@ class Main(QtWidgets.QMainWindow):
     def closeEvent(self, e):
         if self.task is not None:
             self.task["cancelled"] = True
-            proc = self.task.get("proc")
-            if proc:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            _kill_proc(self.task.get("proc"))
         if self.worker:
             self.worker.cancelled = True
+            for sig in (self.worker.done, self.worker.failed, self.worker.progress):
+                try:
+                    sig.disconnect()
+                except TypeError:
+                    pass
+        if self.thread is not None:
+            self.thread.quit()
+            if not self.thread.wait(5000):
+                self._closing_thread = (self.thread, self.worker)
+                self.thread.setParent(None)
+            self.thread, self.worker = None, None
         self.player.stop()
         super().closeEvent(e)
 
@@ -11116,10 +11804,54 @@ def self_test_setup(steps):
         exe = ffmpeg_exe()
         if not exe:
             raise RuntimeError("no ffmpeg")
-        r = subprocess.run([exe, "-hide_banner", "-version"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([exe, "-hide_banner", "-version"], capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
         if r.returncode != 0:
             raise RuntimeError(r.stderr[-300:])
         return exe + " · " + r.stdout.splitlines()[0]
+
+    def check_export():
+        """A synthetic video cut and joined into MP4 and M4A — including when ffprobe is absent
+        (the Windows and Level-1 macOS bundles), and with an apostrophe in the subtitle path."""
+        global ffprobe_exe
+        exe = ffmpeg_exe()
+        if not exe:
+            raise RuntimeError("no ffmpeg")
+        folder = Path(tempfile.mkdtemp(prefix="rve-export-"))
+        try:
+            sub_dir = folder / "O'Connor"
+            sub_dir.mkdir()
+            src = sub_dir / "src.mp4"
+            srt = sub_dir / "subs.srt"
+            subprocess.run([exe, "-nostdin", "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=3",
+                            "-f", "lavfi", "-i", "sine=f=440:d=3:sample_rate=48000",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src)],
+                           check=True, timeout=120, **_RUN_FLAGS)
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nHello world\n\n", encoding="utf-8")
+            real_probe = ffprobe_exe
+            try:
+                ffprobe_exe = lambda: None
+                info = probe(str(src))
+                if info.get("type") != "video" or not (info.get("video") or {}).get("width"):
+                    raise RuntimeError(f"probe without ffprobe failed: {info!r}")
+                cuts = on_frames([{"d": 0.2, "f": 1.2, "fi": 0.03, "fo": 0.03, "vi": False, "vo": False, "range": [0, 1]},
+                                  {"d": 1.8, "f": 2.8, "fi": 0.03, "fo": 0.03, "vi": False, "vo": False, "range": [2, 3]}],
+                                 info["video"]["fps"], info["duration"])
+                out_mp4 = sub_dir / "out.mp4"
+                produce_video({"cancelled": False, "progress": 0.0, "message": "", "proc": None},
+                              str(src), cuts, SOUND_FADE, False, out_mp4, burn=(srt, SUBTITLE_STYLE))
+                if not out_mp4.is_file() or out_mp4.stat().st_size < 1024:
+                    raise RuntimeError("MP4 export empty")
+                out_m4a = sub_dir / "out.m4a"
+                produce_audio({"cancelled": False, "progress": 0.0, "message": "", "proc": None},
+                              str(src), cuts, info["audio"], "m4a", out_m4a)
+                if not out_m4a.is_file() or out_m4a.stat().st_size < 512:
+                    raise RuntimeError("M4A export empty")
+                return f"mp4={out_mp4.stat().st_size}B m4a={out_m4a.stat().st_size}B"
+            finally:
+                ffprobe_exe = real_probe
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def whisper():
         if not whisper_available():
@@ -11210,6 +11942,7 @@ def self_test_setup(steps):
           "data:", DATA_DIR, flush=True)
     step("probe", lambda: probe_setup(load_config()))
     step("ffmpeg", check_ffmpeg)
+    step("export", check_export)
     step("whisper", whisper)
     step("transcription", transcription)
     step("toolkit", toolkit)
@@ -11252,8 +11985,8 @@ def main():
     if any(qt_tr.load("qtbase_" + name, qt_dir) for name in (_LANG, {"pt": "pt_BR"}.get(_LANG, _LANG))):
         app.installTranslator(qt_tr)
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    source = next((a for a in args if Path(a).suffix.lower() in EXT_VIDEO | EXT_AUDIO or a.endswith(PROJECT_EXT)), None)
-    srt = next((a for a in args if a.lower().endswith(".srt")), None)
+    source = next((a for a in args if is_url(a) or Path(a).suffix.lower() in EXT_VIDEO | EXT_AUDIO or a.endswith(PROJECT_EXT)), None)
+    srt = next((a for a in args if a != source and a.lower().endswith(".srt")), None)
     w = Main(source, srt)
     w.show()
     # macOS hands the files opened from the Finder (double click, Open With, the Dock icon) as

@@ -6,5 +6,5 @@ Exec=readers-video-editor %f
 Icon=readers-video-editor
 Terminal=false
 Categories=AudioVideo;Video;AudioVideoEditing;Qt;
-MimeType=video/mp4;video/x-matroska;video/quicktime;video/webm;audio/mpeg;audio/mp4;audio/x-wav;audio/flac;
+MimeType=video/mp4;video/x-matroska;video/quicktime;video/webm;audio/mpeg;audio/mp4;audio/x-wav;audio/flac;application/x-subrip;
 Keywords=video;cut;edit;transcript;subtitles;srt;

@@ -68,6 +68,7 @@ jobs:
             --add-data "packaging/fonts;fonts" \
             --collect-all imageio_ffmpeg --collect-all faster_whisper --collect-all ctranslate2 \
             --collect-all tokenizers --collect-all huggingface_hub --collect-all soundfile \
+            --collect-data certifi \
             --exclude-module onnxruntime \
             --hidden-import PyQt5.QtMultimedia --hidden-import PyQt5.QtMultimediaWidgets \
             readers_video_editor.py
@@ -132,9 +133,9 @@ jobs:
         run: |
           H="$RUNNER_TEMP/fresh-home"; mkdir -p "$H"
           env -i HOME="$H" USER="$USER" SHELL=/bin/zsh TMPDIR="$RUNNER_TEMP" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            "dist/Readers Video Editor.app/Contents/MacOS/Readers Video Editor" --self-test-setup=probe,ffmpeg,whisper,transcription,toolkit,claude-env,ffmpeg-tools,ytdlp,anthropic,sound
+            "dist/Readers Video Editor.app/Contents/MacOS/Readers Video Editor" --self-test-setup=probe,ffmpeg,export,whisper,transcription,toolkit,claude-env,ffmpeg-tools,ytdlp,anthropic,sound
 
-      - name: Does it start? (Windows)
+      - name: Does it start and export? (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -144,6 +145,8 @@ jobs:
           if ($p.HasExited) { throw "the app quit on its own (exit code $($p.ExitCode))" }
           Stop-Process -Id $p.Id
           Write-Host "it started and was still running"
+          & $exe.FullName --self-test-setup=probe,ffmpeg,export
+          if ($LASTEXITCODE -ne 0) { throw "export self-test failed ($LASTEXITCODE)" }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -179,13 +182,14 @@ jobs:
           mkdir -p out
           mv "packaging/readers-video-editor_${VERSION}_all.deb" out/
 
-      - name: Does it install and start?
+      - name: Does it install, start and export?
         run: |
           sudo apt-get install -y -qq ./out/readers-video-editor_${VERSION}_all.deb
           xvfb-run -a readers-video-editor &
           PID=$!
           sleep 30
           kill "$PID" && echo "it installed, started and was still running"
+          readers-video-editor --self-test-setup=probe,ffmpeg,export
 
       - uses: actions/upload-artifact@v4
         with:

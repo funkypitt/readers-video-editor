@@ -14,13 +14,14 @@ install -Dm644 "$HERE/readers-video-editor.desktop" "$ROOT/usr/share/application
 install -Dm644 "$HERE/readers-video-editor.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/readers-video-editor.svg"
 install -Dm644 "$SRC/LICENSE" "$ROOT/usr/share/doc/readers-video-editor/copyright"
 mkdir -p "$ROOT/DEBIAN"
+chmod 755 "$ROOT/DEBIAN"
 cat > "$ROOT/DEBIAN/control" <<CTRL
 Package: readers-video-editor
 Version: $VERSION
 Section: video
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.8), python3-pyqt5, python3-pyqt5.qtmultimedia, python3-venv, python3-pip, python3-numpy, python3-soundfile, ffmpeg, gstreamer1.0-plugins-good, gstreamer1.0-libav
+Depends: python3 (>= 3.8), python3-pyqt5, python3-pyqt5.qtmultimedia, python3-venv, python3-pip, python3-numpy, python3-soundfile, python3-certifi, ffmpeg, gstreamer1.0-plugins-good, gstreamer1.0-libav
 Maintainer: funkypitt <pierregallaz@gmail.com>
 Homepage: https://github.com/funkypitt/readers-video-editor
 Description: Cut a video or a recording by highlighting its text
