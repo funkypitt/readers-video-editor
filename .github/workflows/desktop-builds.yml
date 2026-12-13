@@ -145,8 +145,13 @@ jobs:
           if ($p.HasExited) { throw "the app quit on its own (exit code $($p.ExitCode))" }
           Stop-Process -Id $p.Id
           Write-Host "it started and was still running"
-          & $exe.FullName --self-test-setup=probe,ffmpeg,export
-          if ($LASTEXITCODE -ne 0) { throw "export self-test failed ($LASTEXITCODE)" }
+          $env:PYTHONIOENCODING = "utf-8"
+          $out = "$env:RUNNER_TEMP\selftest-out.txt"
+          $err = "$env:RUNNER_TEMP\selftest-err.txt"
+          $st = Start-Process -FilePath $exe.FullName -ArgumentList '--self-test-setup=probe,ffmpeg,export' -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if (Test-Path $out) { Get-Content -Encoding utf8 $out }
+          if (Test-Path $err) { Get-Content -Encoding utf8 $err }
+          if ($st.ExitCode -ne 0) { throw "export self-test failed ($($st.ExitCode))" }
 
       - uses: actions/upload-artifact@v4
         with:
