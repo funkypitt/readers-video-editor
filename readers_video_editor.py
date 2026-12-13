@@ -2858,7 +2858,7 @@ def probe(path):
                "stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation",
                "-of", "json", path]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **_RUN_FLAGS)
             raw = json.loads(r.stdout or "{}")
         except (OSError, ValueError, subprocess.TimeoutExpired):
             raw = {}
@@ -2888,7 +2888,7 @@ def probe(path):
     if not ff:
         return {}
     try:
-        r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", path], capture_output=True, text=True, timeout=60, **_RUN_FLAGS)
+        r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **_RUN_FLAGS)
         out = r.stderr
     except (OSError, subprocess.TimeoutExpired):
         return {}
@@ -2949,7 +2949,7 @@ def extract_audio(source, wav, duration=0.0, has_audio=True):
         os.replace(tmp, wav)
         return
     r = subprocess.run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-i", source, "-vn", "-acodec", "pcm_s16le",
-                        "-ar", "16000", "-ac", "1", str(tmp)], capture_output=True, text=True, **_RUN_FLAGS)
+                        "-ar", "16000", "-ac", "1", str(tmp)], capture_output=True, text=True, encoding="utf-8", errors="replace", **_RUN_FLAGS)
     if r.returncode != 0 or not tmp.exists():
         if tmp.exists():
             try:
@@ -2976,7 +2976,7 @@ def listening_copy(source, folder):
     tmp = copy.with_name(f"listening.{os.getpid()}.{threading.get_ident()}.tmp.m4a")
     r = subprocess.run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-i", source, "-vn", "-map", "0:a:0", "-c:a", "aac",
                         "-b:a", "160k", "-aac_pns", "0", "-movflags", "+faststart", str(tmp)],
-                       capture_output=True, text=True, **_RUN_FLAGS)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", **_RUN_FLAGS)
     if r.returncode != 0 or not tmp.exists():
         if tmp.exists():
             try:
@@ -4106,7 +4106,7 @@ def claude_places():
             os.path.join(appdata, "npm"),
             os.path.join(home, ".volta", "bin"),
         ]
-        return [os.path.join(r, n) for r in roots for n in ("claude.exe", "claude.cmd", "claude")]
+        return [os.path.join(r, n) for r in roots for n in ("claude.exe", "claude.cmd", "claude.bat")]
     places = [os.path.join(home, ".local", "bin", "claude"), os.path.join(home, ".claude", "local", "claude"),
               os.path.join(home, ".npm-global", "bin", "claude"), os.path.join(home, ".volta", "bin", "claude"),
               "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"]
@@ -4153,7 +4153,7 @@ def claude_test(exe):
     cmd = [exe, "-p", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--tools", "",
            "--model", "sonnet", "Answer with the single word OK."]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=claude_child_env(), cwd=WORK_DIR, **_RUN_FLAGS)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, env=claude_child_env(), cwd=WORK_DIR, **_RUN_FLAGS)
     except subprocess.TimeoutExpired:
         return False, _("Claude Code did not answer in time.")
     except OSError as ex:
@@ -4175,7 +4175,7 @@ def claude_signed_in(exe):
     """True or False from `claude auth status` (a quick look, nothing sent to the model); None
     when this Claude Code cannot say (one older than its `auth` command)."""
     try:
-        r = subprocess.run([exe, "auth", "status", "--json"], capture_output=True, text=True, timeout=20,
+        r = subprocess.run([exe, "auth", "status", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
                            env=claude_child_env(), **_RUN_FLAGS)
         data = json.loads(r.stdout or "")
         return bool(data.get("loggedIn")) if isinstance(data, dict) and "loggedIn" in data else None
@@ -4340,7 +4340,7 @@ def ollama_start(exe):
         if sys.platform == "darwin" and (os.path.isdir("/Applications/Ollama.app") or os.path.isdir(os.path.expanduser("~/Applications/Ollama.app"))):
             subprocess.Popen(["open", "-a", "Ollama"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
-            subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **_RUN_FLAGS)
     except OSError:
         return False
     for _k in range(60):      # the Mac app takes longer the first time
@@ -4634,7 +4634,7 @@ try:
 
         def _once(self, cmd, prompt, env, tool, _re, _sp, NS):
             flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
-            r = _sp.run(cmd, input=prompt, capture_output=True, text=True, env=env, cwd=self.work, timeout=1800, **flags)
+            r = _sp.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, cwd=self.work, timeout=1800, **flags)
             if r.returncode != 0:
                 raise RuntimeError("claude: " + (r.stderr or r.stdout or "")[-300:].strip())
             data = json.loads(r.stdout)
@@ -4735,7 +4735,7 @@ def run_bridge(task, job, folder, on_message=None, python=None, env_extra=None):
     write_json(job_file, job)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", **(env_extra or {}))
     proc = subprocess.Popen([python or toolkit_python(), str(script), str(job_file)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace", env=env, **_popen_group_flags())
+                            text=True, encoding="utf-8", errors="replace", env=env, **_popen_group_flags())
     task["proc"] = proc
     result, error, tail = None, "", []
     try:
@@ -5813,7 +5813,7 @@ def piece_length(path, fallback=None):
     if ff:
         try:
             r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", str(path)],
-                               capture_output=True, text=True, timeout=120, **_RUN_FLAGS)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, **_RUN_FLAGS)
             m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
             if m:
                 val = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
@@ -5836,8 +5836,8 @@ class Cancelled(Exception):
 
 def _run_ffmpeg(cmd, task, log, on_time=None):
     cmd = cmd[:1] + ["-nostdin", "-v", "error", "-progress", "pipe:1", "-nostats"] + cmd[1:]
-    with open(log, "w") as err:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, **_popen_group_flags())
+    with open(log, "w", encoding="utf-8") as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8", errors="replace", **_popen_group_flags())
     task["proc"] = proc
     try:
         for line in proc.stdout:
@@ -5858,7 +5858,7 @@ def _run_ffmpeg(cmd, task, log, on_time=None):
         raise Cancelled()
     if proc.returncode != 0:
         try:
-            with open(log) as f:
+            with open(log, encoding="utf-8", errors="replace") as f:
                 detail = f.read()[-600:].strip()
         except OSError:
             detail = ""
@@ -5962,7 +5962,7 @@ def finish_sound(task, toolkit, src, fmt, channels, folder, share=(0.0, 1.0), py
     lock = take_gpu_lock(task)
     try:
         free_gpu(task)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                                 env=env, cwd=toolkit, **_popen_group_flags())
     except BaseException:
         if lock:
